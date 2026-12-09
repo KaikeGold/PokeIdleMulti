@@ -8,6 +8,7 @@ App leve para Windows que roda 4 contas do [PokeIdle](https://pokeidle.io/app) a
 - Cada conta renderiza como 1920x1080 a 100%, em qualquer tamanho de tela
 - Voltar/avançar, e cada conta reabre na mesma página e rolagem
 - Volume individual, mudo por conta e "Mutar/Desmutar todas" (Ctrl+M)
+- Resolução interna reduzida (75/50/35%) para economizar GPU, mantendo o layout em 1920x1080
 - Contador e limite de FPS, menos animações, desligar a visualização de uma conta mantendo-a rodando
 - Bandeja do sistema: continua rodando em segundo plano, com opção de congelar as contas e de iniciar com o Windows
 - Economia de CPU/RAM: pausa o desenho das contas ocultas, descarrega contas paradas no login, manda memória ociosa para o disco
