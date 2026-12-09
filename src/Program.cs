@@ -306,6 +306,7 @@ namespace PokeIdleMulti
         public bool[] Muted = { false, false, false, false };
         public bool[] ViewOff = { false, false, false, false }; // visualização desligada (página segue rodando)
         public int[] Volume = { 100, 100, 100, 100 }; // volume de cada conta, 0-100
+        public int RenderScale = 100; // resolução interna das contas, em % (100, 75, 50)
         public int Focus = -1; // -1 = grade 2x2
         public bool PauseHidden = true; // contas não exibidas (bandeja / atrás do foco) param de desenhar
         public bool FreezeInTray = false; // congela todas as contas enquanto o app está na bandeja
@@ -345,6 +346,7 @@ namespace PokeIdleMulti
                     else if (k == "pausehidden") c.PauseHidden = v != "0";
                     else if (k == "reducemotion") c.ReduceMotion = v != "0";
                     else if (k == "freezetray") c.FreezeInTray = v == "1";
+                    else if (k == "renderscale") { int rs; if (int.TryParse(v, out rs)) c.RenderScale = Math.Max(25, Math.Min(100, rs)); }
                     else if (k == "fps") { int.TryParse(v, out c.Fps); if (c.Fps < 5 || c.Fps > 240) c.Fps = 30; }
                     else if (k == "traytip") c.TrayTipShown = v == "1";
                     else if (k == "window") c.Window = v;
@@ -380,6 +382,7 @@ namespace PokeIdleMulti
                 sb.AppendLine("fps=" + Fps);
                 sb.AppendLine("reducemotion=" + (ReduceMotion ? "1" : "0"));
                 sb.AppendLine("freezetray=" + (FreezeInTray ? "1" : "0"));
+                sb.AppendLine("renderscale=" + RenderScale);
                 sb.AppendLine("traytip=" + (TrayTipShown ? "1" : "0"));
                 sb.AppendLine("window=" + Window);
                 for (int i = 0; i < 4; i++)
@@ -400,13 +403,253 @@ namespace PokeIdleMulti
         }
     }
 
+    // ---------- DirectComposition (só o necessário para ampliar a imagem do WebView) ----------
+    [StructLayout(LayoutKind.Sequential)]
+    struct D2DMatrix3x2 { public float M11, M12, M21, M22, Dx, Dy; }
+
+    [ComImport, Guid("c37ea93a-e7aa-450d-b16f-9746cb0407f3"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDCompositionDevice
+    {
+        [PreserveSig] int Commit();
+        [PreserveSig] int WaitForCommitCompletion();
+        [PreserveSig] int GetFrameStatistics(IntPtr stats);
+        [PreserveSig] int CreateTargetForHwnd(IntPtr hwnd, [MarshalAs(UnmanagedType.Bool)] bool topmost, out IDCompositionTarget target);
+        [PreserveSig] int CreateVisual(out IDCompositionVisual visual);
+    }
+
+    [ComImport, Guid("eacdd04c-117e-4e17-88f4-d1b12b0e3d89"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDCompositionTarget
+    {
+        [PreserveSig] int SetRoot(IDCompositionVisual visual);
+    }
+
+    [ComImport, Guid("4d93059d-097b-4651-9a60-f0f25116e2f3"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDCompositionVisual
+    {
+        [PreserveSig] int SetOffsetXAnim(IntPtr animation);   // 3
+        [PreserveSig] int SetOffsetX(float x);                // 4
+        [PreserveSig] int SetOffsetYAnim(IntPtr animation);   // 5
+        [PreserveSig] int SetOffsetY(float y);                // 6
+        [PreserveSig] int SetTransformObj(IntPtr transform);  // 7
+        [PreserveSig] int SetTransform(ref D2DMatrix3x2 m);   // 8
+        [PreserveSig] int SetTransformParent(IntPtr visual);  // 9
+        [PreserveSig] int SetEffect(IntPtr effect);           // 10
+        [PreserveSig] int SetBitmapInterpolationMode(int mode); // 11 (0 = vizinho mais próximo, 1 = linear)
+    }
+
+    static class DComp
+    {
+        [DllImport("dcomp.dll")] public static extern int DCompositionCreateDevice2(IntPtr renderingDevice, ref Guid iid, out IntPtr device);
+        [DllImport("user32.dll")] public static extern IntPtr SetCursor(IntPtr hCursor);
+        [DllImport("user32.dll")] public static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT e);
+        [StructLayout(LayoutKind.Sequential)]
+        public struct TRACKMOUSEEVENT { public int cbSize; public uint dwFlags; public IntPtr hwndTrack; public uint dwHoverTime; }
+        public static void Check(int hr) { if (hr < 0) Marshal.ThrowExceptionForHR(hr); }
+    }
+
+    // Hospeda o WebView2 de uma conta. Escala 1 = modo normal (janela do próprio Chromium).
+    // Escala < 1 = "resolução interna reduzida": a página é desenhada numa superfície menor e o
+    // compositor do Windows (DirectComposition) amplia na tela; o mouse é repassado com as coordenadas
+    // convertidas. Menos pixels para rasterizar e compor por quadro = menos GPU.
+    class WebHost : Control
+    {
+        public readonly double RenderScale;
+        CoreWebView2Controller ctl;
+        CoreWebView2CompositionController comp;
+        IDCompositionDevice dev;
+        IDCompositionTarget target;
+        IDCompositionVisual visual;
+        Form hookedForm;
+        bool tracking;
+
+        public event EventHandler ZoomFactorChanged;
+
+        public WebHost(double scale)
+        {
+            RenderScale = scale >= 0.99 ? 1 : Math.Max(0.25, scale);
+            SetStyle(ControlStyles.Opaque | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.Selectable, true);
+            BackColor = Color.Black;
+            TabStop = true;
+        }
+
+        public CoreWebView2 CoreWebView2 { get { return ctl == null ? null : ctl.CoreWebView2; } }
+        public double ZoomFactor
+        {
+            get { return ctl == null ? 1 : ctl.ZoomFactor; }
+            set { if (ctl != null) ctl.ZoomFactor = value; }
+        }
+        // Largura/altura (px físicos) em que a página é realmente desenhada.
+        public int RenderWidth { get { return RenderScale >= 1 ? Width : Math.Max(1, (int)Math.Round(Width * RenderScale)); } }
+        // mesma proporção da largura, para o layout continuar 1920x1080
+        public int RenderHeight { get { return RenderScale >= 1 || Width < 1 ? Height : Math.Max(1, (int)Math.Round(Height * (double)RenderWidth / Width)); } }
+
+        public async Task EnsureCoreWebView2Async(CoreWebView2Environment env, CoreWebView2ControllerOptions opts)
+        {
+            if (ctl != null) return;
+            if (RenderScale >= 1)
+                ctl = await env.CreateCoreWebView2ControllerAsync(Handle, opts);
+            else
+            {
+                comp = await env.CreateCoreWebView2CompositionControllerAsync(Handle, opts);
+                ctl = comp;
+                SetupComposition();
+                comp.CursorChanged += delegate { if (ClientRectangle.Contains(PointToClient(MousePosition))) DComp.SetCursor(comp.Cursor); };
+            }
+            if (IsDisposed) { ctl.Close(); ctl = null; return; }
+            ctl.DefaultBackgroundColor = Color.Black;
+            ctl.ZoomFactorChanged += delegate { if (ZoomFactorChanged != null) ZoomFactorChanged(this, EventArgs.Empty); };
+            ctl.AcceleratorKeyPressed += OnAccelerator;
+            ctl.MoveFocusRequested += delegate(object s, CoreWebView2MoveFocusRequestedEventArgs e)
+            {
+                // Tab saindo da página: devolve o foco para o formulário
+                var f = FindForm(); if (f != null) f.SelectNextControl(this, e.Reason == CoreWebView2MoveFocusReason.Next, true, true, true);
+                e.Handled = true;
+            };
+            hookedForm = FindForm();
+            if (hookedForm != null) hookedForm.Move += OnFormMove;
+            if (comp != null)
+            {
+                // CSS px por px físico = RasterizationScale x Zoom. Com a superfície RenderScale vezes menor,
+                // a rasterização cai na mesma proporção e o layout continua 1920x1080 com o mesmo zoom.
+                ctl.ShouldDetectMonitorScaleChanges = false;
+                ApplyRaster();
+            }
+            SyncBounds();
+            ctl.IsVisible = Visible;
+        }
+
+        void SetupComposition()
+        {
+            Guid iid = typeof(IDCompositionDevice).GUID;
+            IntPtr p;
+            DComp.Check(DComp.DCompositionCreateDevice2(IntPtr.Zero, ref iid, out p));
+            try { dev = (IDCompositionDevice)Marshal.GetObjectForIUnknown(p); }
+            finally { Marshal.Release(p); }
+            DComp.Check(dev.CreateTargetForHwnd(Handle, true, out target));
+            DComp.Check(dev.CreateVisual(out visual));
+            DComp.Check(target.SetRoot(visual));
+            visual.SetBitmapInterpolationMode(1); // linear: amplia suave em vez de pixelado
+            comp.RootVisualTarget = visual;
+            DComp.Check(dev.Commit());
+        }
+
+        void SyncBounds()
+        {
+            if (ctl == null || Width < 1 || Height < 1) return;
+            int rw = RenderWidth, rh = RenderHeight;
+            ApplyRaster();
+            ctl.Bounds = new Rectangle(0, 0, rw, rh);
+            if (visual != null)
+            {
+                var m = new D2DMatrix3x2 { M11 = (float)Width / rw, M22 = (float)Height / rh };
+                visual.SetTransform(ref m);
+                dev.Commit();
+            }
+        }
+
+        void ApplyRaster()
+        {
+            if (comp == null) return;
+            double r = (DeviceDpi / 96.0) * ((double)RenderWidth / Math.Max(1, Width));
+            if (Width < 1) r = (DeviceDpi / 96.0) * RenderScale;
+            if (Math.Abs(ctl.RasterizationScale - r) > 0.0005) ctl.RasterizationScale = r;
+        }
+
+        protected override void OnDpiChangedAfterParent(EventArgs e) { base.OnDpiChangedAfterParent(e); ApplyRaster(); }
+
+        void OnFormMove(object s, EventArgs e) { if (ctl != null) try { ctl.NotifyParentWindowPositionChanged(); } catch { } }
+
+        void OnAccelerator(object s, CoreWebView2AcceleratorKeyPressedEventArgs e)
+        {
+            if (e.KeyEventKind != CoreWebView2KeyEventKind.KeyDown && e.KeyEventKind != CoreWebView2KeyEventKind.SystemKeyDown) return;
+            var f = FindForm() as MainForm;
+            if (f != null && f.HandleHotkey((Keys)e.VirtualKey | ModifierKeys)) e.Handled = true;
+        }
+
+        protected override void OnSizeChanged(EventArgs e) { base.OnSizeChanged(e); SyncBounds(); }
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (ctl != null) try { ctl.IsVisible = Visible; } catch { }
+        }
+        protected override void OnGotFocus(EventArgs e)
+        {
+            base.OnGotFocus(e);
+            if (ctl != null) try { ctl.MoveFocus(CoreWebView2MoveFocusReason.Programmatic); } catch { }
+        }
+
+        static int Lo(IntPtr v) { return (short)((long)v & 0xFFFF); }
+        static int Hi(IntPtr v) { return (short)(((long)v >> 16) & 0xFFFF); }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (comp != null)
+            {
+                const int WM_SETCURSOR = 0x20, WM_MOUSEMOVE = 0x200, WM_LAST = 0x20E, WM_MOUSELEAVE = 0x2A3;
+                const int WM_MOUSEWHEEL = 0x20A, WM_MOUSEHWHEEL = 0x20E, WM_XBUTTONDOWN = 0x20B, WM_XBUTTONDBLCLK = 0x20D;
+                int msg = m.Msg;
+                if (msg == WM_SETCURSOR && Lo(m.LParam) == 1) { DComp.SetCursor(comp.Cursor); m.Result = (IntPtr)1; return; }
+                if (msg == WM_MOUSELEAVE)
+                {
+                    tracking = false;
+                    try { comp.SendMouseInput(CoreWebView2MouseEventKind.Leave, CoreWebView2MouseEventVirtualKeys.None, 0, Point.Empty); } catch { }
+                    return;
+                }
+                if (msg >= WM_MOUSEMOVE && msg <= WM_LAST)
+                {
+                    Point pt;
+                    uint data = 0;
+                    if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL)
+                    {
+                        pt = PointToClient(new Point(Lo(m.LParam), Hi(m.LParam))); // roda vem em coordenadas de tela
+                        data = unchecked((uint)Hi(m.WParam));
+                    }
+                    else
+                    {
+                        pt = new Point(Lo(m.LParam), Hi(m.LParam));
+                        if (msg >= WM_XBUTTONDOWN && msg <= WM_XBUTTONDBLCLK) data = (uint)Hi(m.WParam);
+                    }
+                    if (msg == WM_MOUSEMOVE && !tracking)
+                    {
+                        var t = new DComp.TRACKMOUSEEVENT { cbSize = Marshal.SizeOf(typeof(DComp.TRACKMOUSEEVENT)), dwFlags = 2 /*TME_LEAVE*/, hwndTrack = Handle };
+                        tracking = DComp.TrackMouseEvent(ref t);
+                    }
+                    bool down = msg == 0x201 || msg == 0x204 || msg == 0x207 || msg == WM_XBUTTONDOWN || msg == 0x203 || msg == 0x206 || msg == 0x209 || msg == WM_XBUTTONDBLCLK;
+                    bool up = msg == 0x202 || msg == 0x205 || msg == 0x208 || msg == 0x20C;
+                    if (down) { if (!Focused) Focus(); Capture = true; }
+                    var vk = (CoreWebView2MouseEventVirtualKeys)(Lo(m.WParam) & 0xFFFF);
+                    if (up && (vk & (CoreWebView2MouseEventVirtualKeys.LeftButton | CoreWebView2MouseEventVirtualKeys.RightButton | CoreWebView2MouseEventVirtualKeys.MiddleButton | CoreWebView2MouseEventVirtualKeys.XButton1 | CoreWebView2MouseEventVirtualKeys.XButton2)) == 0)
+                        Capture = false;
+                    if (Width > 0 && Height > 0)
+                        pt = new Point((int)Math.Floor(pt.X * (double)RenderWidth / Width), (int)Math.Floor(pt.Y * (double)RenderHeight / Height));
+                    try { comp.SendMouseInput((CoreWebView2MouseEventKind)msg, vk, data, pt); } catch { }
+                    return;
+                }
+            }
+            base.WndProc(ref m);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (hookedForm != null) { hookedForm.Move -= OnFormMove; hookedForm = null; }
+                if (ctl != null) { try { ctl.Close(); } catch { } ctl = null; comp = null; }
+                if (visual != null) { Marshal.ReleaseComObject(visual); visual = null; }
+                if (target != null) { Marshal.ReleaseComObject(target); target = null; }
+                if (dev != null) { Marshal.ReleaseComObject(dev); dev = null; }
+            }
+            base.Dispose(disposing);
+        }
+    }
+
     class Pane : Panel
     {
         // Resolução virtual que cada conta "enxerga", independente do tamanho do painel.
         public const int VirtualW = 1920, VirtualH = 1080;
 
         public readonly int Index;
-        public WebView2 Web; // recriado quando a conta é descarregada (fecha o processo e libera a RAM)
+        public WebHost Web; // recriado quando a conta é descarregada (fecha o processo e libera a RAM)
         public bool ExtensionsChecked; // instalação da extensão já conferida nesta sessão
         CoreWebView2Environment env;
         readonly Panel view;
@@ -501,7 +744,7 @@ namespace PokeIdleMulti
             backBtn.Enabled = fwdBtn.Enabled = false;
 
             view = new Panel { Dock = DockStyle.Fill, BackColor = Color.Black };
-            Web = new WebView2 { DefaultBackgroundColor = Color.Black };
+            Web = NewHost();
             view.Controls.Add(Web);
             offLabel = new Label
             {
@@ -549,7 +792,7 @@ namespace PokeIdleMulti
         {
             if (Web.CoreWebView2 == null || Web.Width < 16) return;
             double dpi = DeviceDpi / 96.0;
-            double z = Math.Max(0.25, Web.Width / (VirtualW * dpi));
+            double z = Math.Max(0.25, Web.Width / (VirtualW * dpi)); // a redução da resolução é feita pela RasterizationScale
             if (Math.Abs(Web.ZoomFactor - z) > 0.0005) Web.ZoomFactor = z;
         }
 
@@ -803,12 +1046,26 @@ namespace PokeIdleMulti
         void Unload()
         {
             var old = Web;
-            Web = new WebView2 { DefaultBackgroundColor = Color.Black, Visible = false };
+            Web = NewHost(); Web.Visible = false;
             view.Controls.Add(Web);
             view.Controls.Remove(old);
             old.Dispose();
             backBtn.Enabled = fwdBtn.Enabled = false;
             FitView();
+        }
+
+        WebHost NewHost() { return new WebHost(owner.Cfg.RenderScale / 100.0); }
+
+        // Troca a resolução interna: recria o navegador desta conta (recarrega a página).
+        public async Task RecreateAsync()
+        {
+            if (Web.CoreWebView2 == null || env == null) return; // descarregada: usa a nova escala quando voltar
+            bool vis = Web.Visible;
+            Unload();
+            Web.Visible = vis;
+            frozenReason = null;
+            try { await InitAsync(env); } catch (Exception ex) { Log("erro ao recriar: " + ex.Message); }
+            SetHiddenState(lastHidden);
         }
 
         void Log(string msg)
@@ -973,6 +1230,24 @@ namespace PokeIdleMulti
             Tips.SetToolTip(fpsBox, "Limite de quadros por segundo de cada conta. Menos FPS = menos CPU/GPU. Não altera a velocidade do jogo.");
             top.Controls.Add(fpsLbl);
             top.Controls.Add(fpsBox);
+            var resLbl = new Label { Text = "Resolução:", AutoSize = true, ForeColor = Color.Gainsboro, Margin = new Padding(10, 5, 2, 0) };
+            var resBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 58, FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(45, 47, 55), ForeColor = Color.White, Margin = new Padding(0, 1, 0, 0) };
+            foreach (var r in new[] { 100, 75, 50, 35 }) resBox.Items.Add(r + "%");
+            resBox.SelectedItem = Cfg.RenderScale + "%";
+            if (resBox.SelectedIndex < 0) resBox.SelectedItem = "100%";
+            resBox.SelectedIndexChanged += async delegate
+            {
+                int v = int.Parse(((string)resBox.SelectedItem).TrimEnd('%'));
+                if (v == Cfg.RenderScale) return;
+                Cfg.RenderScale = v;
+                SaveSoon();
+                resBox.Enabled = false;
+                try { foreach (var p in panes) await p.RecreateAsync(); }
+                finally { resBox.Enabled = true; }
+            };
+            Tips.SetToolTip(resBox, "Resolução interna das contas. Abaixo de 100% a página é desenhada em menos pixels e ampliada na tela:\nmenos GPU, imagem um pouco mais borrada. Mudar recarrega as contas.");
+            top.Controls.Add(resLbl);
+            top.Controls.Add(resBox);
             pauseChk = new CheckBox { Text = "Pausar desenho das ocultas", Checked = Cfg.PauseHidden, ForeColor = Color.Gainsboro, AutoSize = true, Margin = new Padding(10, 5, 0, 0) };
             pauseChk.CheckedChanged += delegate { Cfg.PauseHidden = pauseChk.Checked; LayoutPanes(); SaveSoon(); };
             Tips.SetToolTip(pauseChk, "Na bandeja (e nas contas cobertas pelo modo foco) a página para de ser desenhada: quase zero GPU/CPU.\nO jogo continua aberto e conectado, como uma aba em segundo plano do navegador.\nDesmarque só se alguma conta parar de progredir na bandeja.");
