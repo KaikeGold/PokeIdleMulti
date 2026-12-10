@@ -1355,16 +1355,17 @@ namespace PokeIdleMulti
                 envOpts.AdditionalBrowserArguments =
                     (Cfg.PauseHidden ? "" : "--disable-background-timer-throttling ") +
                     "--disable-backgrounding-occluded-windows " +
-                    // sem isolamento por site: o captcha da Cloudflare (iframe) roda no mesmo processo
-                    // da conta em vez de abrir 1 processo extra por conta
-                    "--disable-site-isolation-trials " +
+                    // NÃO desligar o isolamento por site (--disable-site-isolation-trials / site-per-process):
+                    // com o captcha da Cloudflare no mesmo processo da página, a verificação falha.
                     // caches/texturas menores e V8 priorizando memória (testado: -14% RAM, mesma CPU)
                     "--enable-low-end-device-mode --js-flags=--optimize-for-size " +
-                    "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,IsolateOrigins,site-per-process,msSmartScreenProtection,msWebOOUI,msPdfOOUI,Translate,AutofillServerCommunication,SpareRendererForSitePerProcess " +
+                    "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,msSmartScreenProtection,msWebOOUI,msPdfOOUI,Translate,AutofillServerCommunication " +
                     // cache do site no SSD (até 1 GB): imagens/scripts vêm do disco em vez de ficar na RAM
                     "--disk-cache-size=1073741824 " +
                     "--no-first-run --disable-sync --disable-component-update " +
                     (Environment.GetEnvironmentVariable("POKEIDLEMULTI_EXTRA_ARGS") ?? "");
+                string argsOverride = Environment.GetEnvironmentVariable("POKEIDLEMULTI_ARGS_OVERRIDE"); // só para testes
+                if (argsOverride != null) envOpts.AdditionalBrowserArguments = argsOverride;
                 // Um único ambiente = um único browser process para as 4 contas.
                 envOpts.AreBrowserExtensionsEnabled = true;
                 HuntUpdater.Cleanup();
