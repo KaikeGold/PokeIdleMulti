@@ -307,7 +307,8 @@ namespace PokeIdleMulti
         public bool[] ViewOff = { false, false, false, false }; // visualização desligada (página segue rodando)
         public int[] Volume = { 100, 100, 100, 100 }; // volume de cada conta, 0-100
         public int RenderScale = 100; // resolução interna das contas, em % (100, 75, 50)
-        public int Focus = -1; // -1 = grade 2x2
+        public int Focus = -1; // -1 = grade
+        public int Count = 4;  // quantas contas abrir (1-4; o jogo permite até 4 por usuário)
         public bool PauseHidden = true; // contas não exibidas (bandeja / atrás do foco) param de desenhar
         public bool FreezeInTray = false; // congela todas as contas enquanto o app está na bandeja
         public bool MinimalRam { get { return true; } } // sempre manda a memória ociosa para o SSD (pagefile)
@@ -343,6 +344,7 @@ namespace PokeIdleMulti
                     string k = raw.Substring(0, eq).Trim(), v = raw.Substring(eq + 1).Trim();
                     if (k == "url") c.Url = v;
                     else if (k == "focus") int.TryParse(v, out c.Focus);
+                    else if (k == "count") { int n; if (int.TryParse(v, out n)) c.Count = Math.Max(1, Math.Min(4, n)); }
                     else if (k == "pausehidden") c.PauseHidden = v != "0";
                     else if (k == "reducemotion") c.ReduceMotion = v != "0";
                     else if (k == "freezetray") c.FreezeInTray = v == "1";
@@ -362,7 +364,7 @@ namespace PokeIdleMulti
                         else if (kind == "scroll") c.Scrolls[i] = v;
                     }
                 }
-                if (c.Focus < -1 || c.Focus > 3) c.Focus = -1;
+                if (c.Focus < -1 || c.Focus >= c.Count) c.Focus = -1;
                 // versão anterior abria a landing page; o jogo fica em /app
                 if (c.Url.TrimEnd('/') == "https://pokeidle.io" || c.Url.Length == 0) c.Url = Program.DefaultUrl;
             }
@@ -378,6 +380,7 @@ namespace PokeIdleMulti
                 var sb = new StringBuilder();
                 sb.AppendLine("url=" + Url);
                 sb.AppendLine("focus=" + Focus);
+                sb.AppendLine("count=" + Count);
                 sb.AppendLine("pausehidden=" + (PauseHidden ? "1" : "0"));
                 sb.AppendLine("fps=" + Fps);
                 sb.AppendLine("reducemotion=" + (ReduceMotion ? "1" : "0"));
@@ -1056,6 +1059,23 @@ namespace PokeIdleMulti
 
         WebHost NewHost() { return new WebHost(owner.Cfg.RenderScale / 100.0); }
 
+        // Conta desativada no seletor "Contas": fecha o navegador dela (libera RAM/CPU).
+        // Os dados (login, página, rolagem) ficam no perfil e voltam quando ela for reativada.
+        public void CloseAccount()
+        {
+            frozenReason = null;
+            Unload();
+            SetFpsText("");
+        }
+
+        public async Task ReopenAsync(CoreWebView2Environment env)
+        {
+            Web.Visible = true;
+            frozenReason = null;
+            try { await InitAsync(env); } catch (Exception ex) { Log("erro ao reabrir: " + ex.Message); }
+            SetHiddenState(lastHidden);
+        }
+
         // Troca a resolução interna: recria o navegador desta conta (recarrega a página).
         public async Task RecreateAsync()
         {
@@ -1203,20 +1223,33 @@ namespace PokeIdleMulti
             urlBox.KeyDown += delegate(object o, KeyEventArgs e) { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; ApplyUrl(); } };
             top.Controls.Add(lbl);
             top.Controls.Add(urlBox);
-            top.Controls.Add(TopBtn("Abrir nas 4", delegate { ApplyUrl(); }));
+            top.Controls.Add(TopBtn("Abrir em todas", delegate { ApplyUrl(); }));
             top.Controls.Add(TopBtn("Recarregar todas", delegate { ReloadAll(); }));
             muteAllBtn = TopBtn("Mutar todas", delegate { ToggleMuteAll(); });
             top.Controls.Add(muteAllBtn);
-            top.Controls.Add(TopBtn("Grade 2x2", delegate { SetFocus(-1); }));
+            top.Controls.Add(TopBtn("Grade", delegate { SetFocus(-1); }));
             var allViewBtn = TopBtn("👁 Todas", delegate
             {
                 bool anyOn = false;
-                foreach (var v in Cfg.ViewOff) if (!v) anyOn = true;
-                foreach (var p in panes) p.SetViewOff(anyOn);
+                for (int k = 0; k < Cfg.Count; k++) if (!Cfg.ViewOff[k]) anyOn = true;
+                foreach (var p in Active) p.SetViewOff(anyOn);
             });
-            Tips.SetToolTip(allViewBtn, "Liga/desliga a visualização das 4 contas (elas continuam rodando).");
+            Tips.SetToolTip(allViewBtn, "Liga/desliga a visualização de todas as contas (elas continuam rodando).");
             top.Controls.Add(allViewBtn);
             top.Controls.Add(TopBtn("Ir p/ bandeja", delegate { HideToTray(); }));
+            var countLbl = new Label { Text = "Contas:", AutoSize = true, ForeColor = Color.Gainsboro, Margin = new Padding(10, 5, 2, 0) };
+            var countBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 40, FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(45, 47, 55), ForeColor = Color.White, Margin = new Padding(0, 1, 0, 0) };
+            for (int n = 1; n <= 4; n++) countBox.Items.Add(n.ToString());
+            countBox.SelectedItem = Cfg.Count.ToString();
+            countBox.SelectedIndexChanged += async delegate
+            {
+                countBox.Enabled = false;
+                try { await SetCountAsync(int.Parse((string)countBox.SelectedItem)); }
+                finally { countBox.Enabled = true; }
+            };
+            Tips.SetToolTip(countBox, "Quantas contas abrir (máximo 4 por usuário).\nAs contas desativadas são fechadas, mas o login delas fica salvo.");
+            top.Controls.Add(countLbl);
+            top.Controls.Add(countBox);
             var fpsLbl = new Label { Text = "FPS:", AutoSize = true, ForeColor = Color.Gainsboro, Margin = new Padding(10, 5, 2, 0) };
             fpsBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 52, FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(45, 47, 55), ForeColor = Color.White, Margin = new Padding(0, 1, 0, 0) };
             foreach (var f in new[] { 10, 15, 20, 30, 60, 240 }) fpsBox.Items.Add(f == 240 ? "máx" : f.ToString());
@@ -1226,7 +1259,7 @@ namespace PokeIdleMulti
             {
                 string v = (string)fpsBox.SelectedItem;
                 Cfg.Fps = v == "máx" ? 240 : int.Parse(v);
-                foreach (var p in panes) p.ApplyFps();
+                foreach (var p in Active) p.ApplyFps();
                 SaveSoon();
             };
             Tips.SetToolTip(fpsBox, "Limite de quadros por segundo de cada conta. Menos FPS = menos CPU/GPU. Não altera a velocidade do jogo.");
@@ -1244,7 +1277,7 @@ namespace PokeIdleMulti
                 Cfg.RenderScale = v;
                 SaveSoon();
                 resBox.Enabled = false;
-                try { foreach (var p in panes) await p.RecreateAsync(); }
+                try { foreach (var p in Active) await p.RecreateAsync(); }
                 finally { resBox.Enabled = true; }
             };
             Tips.SetToolTip(resBox, "Resolução interna das contas. Abaixo de 100% a página é desenhada em menos pixels e ampliada na tela:\nmenos GPU, imagem um pouco mais borrada. Mudar recarrega as contas.");
@@ -1255,7 +1288,7 @@ namespace PokeIdleMulti
             Tips.SetToolTip(pauseChk, "Na bandeja (e nas contas cobertas pelo modo foco) a página para de ser desenhada: quase zero GPU/CPU.\nO jogo continua aberto e conectado, como uma aba em segundo plano do navegador.\nDesmarque só se alguma conta parar de progredir na bandeja.");
             top.Controls.Add(pauseChk);
             var motionChk = new CheckBox { Text = "Menos animações", Checked = Cfg.ReduceMotion, ForeColor = Color.Gainsboro, AutoSize = true, Margin = new Padding(10, 5, 0, 0) };
-            motionChk.CheckedChanged += delegate { Cfg.ReduceMotion = motionChk.Checked; foreach (var p in panes) p.ApplyMotion(); SaveSoon(); };
+            motionChk.CheckedChanged += delegate { Cfg.ReduceMotion = motionChk.Checked; foreach (var p in Active) p.ApplyMotion(); SaveSoon(); };
             Tips.SetToolTip(motionChk, "Ativa o modo \"reduzir movimento\" que o próprio site suporta: desliga estrelas, partículas e brilhos decorativos.\nÉ o que mais reduz CPU/GPU com a janela aberta.");
             top.Controls.Add(motionChk);
 
@@ -1277,17 +1310,17 @@ namespace PokeIdleMulti
             menu.Items.Add("Recarregar todas", null, delegate { ReloadAll(); });
             menu.Items.Add(new ToolStripSeparator());
             var freezeItem = new ToolStripMenuItem("Congelar contas na bandeja (CPU ~0)") { Checked = Cfg.FreezeInTray, CheckOnClick = true };
-            freezeItem.ToolTipText = "Na bandeja, as 4 páginas ficam totalmente pausadas (nenhum script roda).\nAo abrir a janela elas continuam de onde pararam.\nUse só se o jogo calcula o progresso no servidor/offline.";
-            freezeItem.CheckedChanged += delegate { Cfg.FreezeInTray = freezeItem.Checked; SaveSoon(); foreach (var p in panes) { var ig = p.UpdateFreezeAsync(); } };
+            freezeItem.ToolTipText = "Na bandeja, todas as páginas ficam totalmente pausadas (nenhum script roda).\nAo abrir a janela elas continuam de onde pararam.\nUse só se o jogo calcula o progresso no servidor/offline.";
+            freezeItem.CheckedChanged += delegate { Cfg.FreezeInTray = freezeItem.Checked; SaveSoon(); foreach (var p in Active) { var ig = p.UpdateFreezeAsync(); } };
             menu.Items.Add(freezeItem);
             var autoItem = new ToolStripMenuItem("Iniciar com o Windows (na bandeja)") { Checked = Autostart.IsEnabled(), CheckOnClick = true };
             autoItem.CheckedChanged += delegate { Autostart.Set(autoItem.Checked); };
             menu.Items.Add(autoItem);
             menu.Items.Add("Verificar atualização da extensão /hunt", null, async delegate { await CheckHuntUpdateAsync(true); });
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Sair (fecha as 4 contas)", null, delegate { ExitApp(); });
+            menu.Items.Add("Sair (fecha todas as contas)", null, delegate { ExitApp(); });
             ((ToolStripMenuItem)menu.Items[0]).Font = new Font(menu.Font, FontStyle.Bold);
-            tray = new NotifyIcon { Icon = appIcon, Text = "PokeIdle Multi - 4 contas rodando", Visible = true, ContextMenuStrip = menu };
+            tray = new NotifyIcon { Icon = appIcon, Text = TrayText(), Visible = true, ContextMenuStrip = menu };
             tray.MouseClick += delegate(object o, MouseEventArgs e) { if (e.Button == MouseButtons.Left) ToggleTray(); };
 
             saveTimer.Tick += delegate { saveTimer.Stop(); Cfg.Save(); };
@@ -1297,12 +1330,12 @@ namespace PokeIdleMulti
             fpsTimer.Tick += delegate
             {
                 if (inTray || WindowState == FormWindowState.Minimized) return;
-                foreach (var p in panes) if (p != null) p.PollFps();
+                foreach (var p in Active) if (p != null) p.PollFps();
             };
             fpsTimer.Start();
             scrollTimer.Tick += async delegate
             {
-                foreach (var p in panes)
+                foreach (var p in Active)
                 {
                     if (p.IsShown) await p.CaptureScrollAsync();
                     else await p.UpdateFreezeAsync(); // ex.: conta deslogou enquanto oculta
@@ -1370,7 +1403,7 @@ namespace PokeIdleMulti
                 envOpts.AreBrowserExtensionsEnabled = true;
                 HuntUpdater.Cleanup();
                 env = await CoreWebView2Environment.CreateAsync(null, Config.DataDir, envOpts);
-                foreach (var p in panes) await p.InitAsync(env);
+                foreach (var p in Active) await p.InitAsync(env);
                 LayoutPanes();
                 scrollTimer.Start();
                 lastTrim = DateTime.Now.AddSeconds(-90); // 1ª limpeza ~30 s depois de carregar as contas
@@ -1399,15 +1432,48 @@ namespace PokeIdleMulti
             urlBox.Text = u;
             Cfg.Url = u;
             Cfg.Save();
-            foreach (var p in panes) p.Navigate(u);
+            foreach (var p in Active) p.Navigate(u);
         }
 
         public void GoHome(Pane p) { p.Navigate(Cfg.Url); }
 
+        // contas ativas (as primeiras Cfg.Count)
+        System.Collections.Generic.List<Pane> Active
+        {
+            get
+            {
+                var l = new System.Collections.Generic.List<Pane>();
+                for (int i = 0; i < Cfg.Count; i++) l.Add(panes[i]);
+                return l;
+            }
+        }
+
+        string TrayText() { return "PokeIdle Multi - " + Cfg.Count + (Cfg.Count == 1 ? " conta rodando" : " contas rodando"); }
+
+        async Task SetCountAsync(int n)
+        {
+            n = Math.Max(1, Math.Min(4, n));
+            int old = Cfg.Count;
+            if (n == old) return;
+            if (n < old)
+                for (int i = n; i < old; i++) await panes[i].CaptureScrollAsync();
+            Cfg.Count = n;
+            if (Cfg.Focus >= n) Cfg.Focus = -1;
+            Cfg.Save();
+            for (int i = n; i < old; i++) panes[i].CloseAccount();
+            LayoutPanes();
+            if (env != null)
+                for (int i = old; i < n; i++) await panes[i].ReopenAsync(env);
+            LayoutPanes();
+            UpdateMuteAllBtn();
+            tray.Text = TrayText();
+            trimNow = true;
+        }
+
         // Recarrega todas; antes reinstala a extensão, para uma versão nova baixada entrar em vigor.
         async void ReloadAll()
         {
-            foreach (var p in panes)
+            foreach (var p in Active)
             {
                 if (p.Web.CoreWebView2 == null) continue;
                 p.ExtensionsChecked = false;
@@ -1419,8 +1485,8 @@ namespace PokeIdleMulti
         void ToggleMuteAll()
         {
             bool any = false;
-            foreach (var b in Cfg.Muted) if (!b) any = true;
-            foreach (var p in panes) p.SetMute(any);
+            for (int k = 0; k < Cfg.Count; k++) if (!Cfg.Muted[k]) any = true;
+            foreach (var p in Active) p.SetMute(any);
             UpdateMuteAllBtn();
         }
 
@@ -1431,7 +1497,7 @@ namespace PokeIdleMulti
         public void UpdateMuteAllBtn()
         {
             bool all = true;
-            foreach (var b in Cfg.Muted) if (!b) all = false;
+            for (int k = 0; k < Cfg.Count; k++) if (!Cfg.Muted[k]) all = false;
             string t = all ? "Desmutar todas" : "Mutar todas";
             if (muteAllBtn != null) muteAllBtn.Text = t;
             if (muteAllItem != null) muteAllItem.Text = t;
@@ -1446,20 +1512,37 @@ namespace PokeIdleMulti
             SaveSoon();
         }
 
-        // Grade 2x2, ou modo foco: a conta escolhida cobre a área toda e as outras ficam por baixo
+        // Grade (colunas x linhas escolhidas para as contas ficarem o maior possível em 16:9),
+        // ou modo foco: a conta escolhida cobre a área toda e as outras ficam por baixo
         // (com "Pausar desenho das ocultas" elas param de desenhar, mas o jogo segue aberto).
         void LayoutPanes()
         {
             int W = stage.ClientSize.Width, H = stage.ClientSize.Height;
             if (W <= 0 || H <= 0) return;
-            int hw = W / 2, hh = H / 2;
+            int n = Cfg.Count;
+            int cols = 1; double best = -1;
+            for (int c = 1; c <= n; c++)
+            {
+                int r = (n + c - 1) / c;
+                double s = Math.Min(W / (double)c / 16.0, (H / (double)r - 28) / 9.0); // 28 = cabeçalho da conta
+                if (s > best + 0.01) { best = s; cols = c; }
+            }
+            int rows = (n + cols - 1) / cols;
             for (int k = 0; k < 4; k++)
             {
-                int c = k % 2, r = k / 2;
-                panes[k].Bounds = new Rectangle(c * hw, r * hh, c == 0 ? hw : W - hw, r == 0 ? hh : H - hh);
+                if (k >= n) { panes[k].Visible = false; continue; }
+                int c = k % cols, r = k / cols;
+                int inRow = Math.Min(cols, n - r * cols);
+                // última linha incompleta fica centralizada
+                double cw = W / (double)cols, ch = H / (double)rows;
+                double x0 = (cols - inRow) * cw / 2;
+                int x = (int)Math.Round(x0 + c * cw), y = (int)Math.Round(r * ch);
+                int x2 = (int)Math.Round(x0 + (c + 1) * cw), y2 = (int)Math.Round((r + 1) * ch);
+                panes[k].Bounds = new Rectangle(x, y, x2 - x, y2 - y);
+                if (!panes[k].Visible) panes[k].Visible = true;
             }
             int f = Cfg.Focus;
-            if (f >= 0)
+            if (f >= 0 && f < n)
             {
                 panes[f].Bounds = new Rectangle(0, 0, W, H);
                 panes[f].BringToFront();
@@ -1470,7 +1553,7 @@ namespace PokeIdleMulti
         void UpdateHidden()
         {
             int f = Cfg.Focus;
-            for (int k = 0; k < 4; k++) panes[k].SetHiddenState(inTray || (f >= 0 && f != k));
+            for (int k = 0; k < Cfg.Count; k++) panes[k].SetHiddenState(inTray || (f >= 0 && f != k));
         }
 
         public bool HandleHotkey(Keys keyData)
@@ -1478,7 +1561,7 @@ namespace PokeIdleMulti
             if (keyData >= (Keys.Control | Keys.D1) && keyData <= (Keys.Control | Keys.D4))
             {
                 int i = (int)(keyData & Keys.KeyCode) - (int)Keys.D1;
-                ToggleFocus(i);
+                if (i < Cfg.Count) ToggleFocus(i);
                 return true;
             }
             if (keyData == (Keys.Control | Keys.D0)) { SetFocus(-1); return true; }
@@ -1635,7 +1718,7 @@ namespace PokeIdleMulti
             {
                 Cfg.TrayTipShown = true;
                 SaveSoon();
-                tray.ShowBalloonTip(4000, "PokeIdle Multi", "As 4 contas continuam rodando aqui na bandeja. Clique no ícone para abrir; botão direito > Sair para fechar.", ToolTipIcon.Info);
+                tray.ShowBalloonTip(4000, "PokeIdle Multi", "As contas continuam rodando aqui na bandeja. Clique no ícone para abrir; botão direito > Sair para fechar.", ToolTipIcon.Info);
             }
         }
 
