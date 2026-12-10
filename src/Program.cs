@@ -1091,10 +1091,12 @@ namespace PokeIdleMulti
             if (offLabel.Text != baseText) offLabel.Text = baseText;
         }
 
+        // IMPORTANTE: os scripts injetados só podem mexer na página principal. Nos iframes (ex.: o captcha
+        // Cloudflare Turnstile) funções nativas alteradas são detectadas e a verificação falha.
         // Limita requestAnimationFrame ao FPS escolhido (o jogo desenha em canvas a cada frame;
         // num monitor de 120-180 Hz isso multiplicava o custo de CPU/GPU por 4 contas).
         public const string FpsLimiterJs =
-            "(function(){if(window.__pimFpsInstalled)return;window.__pimFpsInstalled=true;" +
+            "(function(){if(window!==window.top||window.__pimFpsInstalled)return;window.__pimFpsInstalled=true;" +
             "var orig=window.requestAnimationFrame.bind(window),cbs=new Map(),id=0,pending=false,last=0;" +
             "function tick(t){var fps=window.__pimFps||60;var iv=1000/fps;" +
             "if(fps<240&&t-last<iv-2){orig(tick);return;}last=t;pending=false;var list=cbs;cbs=new Map();if(list.size)window.__pimFrames=(window.__pimFrames||0)+1;" +
@@ -1108,7 +1110,7 @@ namespace PokeIdleMulti
         // Volume por conta: o WebView2 só sabe mutar, então um script na página multiplica o volume
         // de <audio>/<video> e põe um ganho entre o Web Audio do jogo e a saída de som.
         public const string VolumeJs =
-            "(function(){if(window.__pimVolInstalled)return;window.__pimVolInstalled=true;" +
+            "(function(){if(window!==window.top||window.__pimVolInstalled)return;window.__pimVolInstalled=true;" +
             "if(typeof window.__pimVol!='number')window.__pimVol=1;" +
             "var clamp=function(v){return Math.max(0,Math.min(1,v));};" +
             // <audio>/<video>: o volume que o jogo pede fica guardado; o real é pedido x volume da conta
@@ -1141,7 +1143,7 @@ namespace PokeIdleMulti
             try
             {
                 if (volScriptId != null) core.RemoveScriptToExecuteOnDocumentCreated(volScriptId);
-                volScriptId = await core.AddScriptToExecuteOnDocumentCreatedAsync("window.__pimVol=" + v + ";");
+                volScriptId = await core.AddScriptToExecuteOnDocumentCreatedAsync("if(window===window.top)window.__pimVol=" + v + ";");
                 var ignored = core.ExecuteScriptAsync("window.__pimApplyVol?window.__pimApplyVol(" + v + "):(window.__pimVol=" + v + ");");
             }
             catch { }
