@@ -1,10 +1,14 @@
 # PokeIdle Multi
 
-App leve para Windows que roda 4 contas do [PokeIdle](https://pokeidle.io/app) ao mesmo tempo, num único processo do navegador (WebView2), cada conta com o próprio perfil isolado.
+App leve para Windows que roda até 4 contas do [PokeIdle](https://pokeidle.io/app) ao mesmo tempo, num único processo do navegador (WebView2), cada conta com o próprio perfil isolado.
 
 ## Recursos
 
-- 4 contas em grade 2x2 ou com uma em foco (Ctrl+1..4, Ctrl+0 volta à grade)
+- De 1 a 4 contas (o máximo por usuário), em grade ou com uma em foco (Ctrl+1..4, Ctrl+0 volta à grade)
+- Barra compacta; as opções ficam em ⚙ Configurações (e no menu da bandeja)
+- Recuperação automática: se a página de uma conta ou o navegador interno cair, ela é reaberta sozinha
+- Aviso na bandeja quando uma conta volta para a tela de login
+- Atualização do app pelas releases do GitHub, com um clique
 - Cada conta renderiza como 1920x1080 a 100%, em qualquer tamanho de tela
 - Voltar/avançar, e cada conta reabre na mesma página e rolagem
 - Volume individual, mudo por conta e "Mutar/Desmutar todas" (Ctrl+M)

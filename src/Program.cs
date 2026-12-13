@@ -18,12 +18,21 @@ namespace PokeIdleMulti
     static class Program
     {
         public const string DefaultUrl = "https://pokeidle.io/app";
+        public const string Version = "1.3.0";
         public static int ShowMsg;
 
         [STAThread]
         static void Main(string[] args)
         {
             ShowMsg = Native.RegisterWindowMessage("PokeIdleMulti_ShowWindow");
+            // depois de uma atualização: espera a versão antiga fechar antes de abrir
+            int wi = Array.IndexOf(args, "--wait-pid");
+            if (wi >= 0 && wi + 1 < args.Length)
+            {
+                int pid;
+                if (int.TryParse(args[wi + 1], out pid))
+                    try { System.Diagnostics.Process.GetProcessById(pid).WaitForExit(20000); } catch { }
+            }
             bool created;
             string home = Environment.GetEnvironmentVariable("POKEIDLEMULTI_HOME") ?? "";
             string mutexName = "Local\\PokeIdleMulti_SingleInstance" + (home.Length > 0 ? "_" + home.GetHashCode().ToString("x") : "");
@@ -38,6 +47,7 @@ namespace PokeIdleMulti
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 bool startInTray = Array.IndexOf(args, "--tray") >= 0;
+                AppUpdater.CleanupOld();
                 if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("POKEIDLEMULTI_HOME"))) Autostart.RefreshPath();
                 Application.Run(new MainForm(startInTray));
                 GC.KeepAlive(mutex);
@@ -248,6 +258,158 @@ namespace PokeIdleMulti
         static void ServicePointManagerTls()
         {
             System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
+        }
+    }
+
+
+    // Atualização do próprio app pelas releases do GitHub. O exe e as DLLs em uso não podem ser
+    // sobrescritos, mas podem ser renomeados: os antigos viram *.old (apagados na próxima abertura)
+    // e os novos são copiados no lugar. Se algo falhar no meio, tudo volta como estava.
+    static class AppUpdater
+    {
+        public const string Repo = "KaikeGold/PokeIdleMulti";
+        static string ApiUrl
+        {
+            get
+            {
+                string over = Environment.GetEnvironmentVariable("POKEIDLEMULTI_UPDATE_URL"); // só para testes
+                return string.IsNullOrEmpty(over) ? "https://api.github.com/repos/" + Repo + "/releases/latest" : over;
+            }
+        }
+        static string AppDir { get { return Path.GetDirectoryName(Application.ExecutablePath); } }
+
+        public class Release { public Version Ver; public string Tag, ZipUrl, Sha256, Notes; }
+
+        public static Version Parse(string tag)
+        {
+            Version v;
+            return Version.TryParse((tag ?? "").TrimStart('v', 'V'), out v) ? v : null;
+        }
+
+        /// Release mais nova que a versão atual, ou null.
+        public static async Task<Release> CheckAsync()
+        {
+            System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
+            string json;
+            using (var wc = new System.Net.WebClient())
+            {
+                wc.Headers.Add("User-Agent", "PokeIdleMulti-updater");
+                wc.Headers.Add("Accept", "application/vnd.github+json");
+                wc.Encoding = Encoding.UTF8;
+                json = await wc.DownloadStringTaskAsync(ApiUrl);
+            }
+            var ser = new System.Web.Script.Serialization.JavaScriptSerializer();
+            var m = ser.Deserialize<System.Collections.Generic.Dictionary<string, object>>(json);
+            object tag, assets, body;
+            if (!m.TryGetValue("tag_name", out tag)) return null;
+            var ver = Parse(tag as string);
+            if (ver == null || ver <= new Version(Program.Version)) return null;
+            var r = new Release { Ver = ver, Tag = (string)tag };
+            if (m.TryGetValue("body", out body)) r.Notes = body as string;
+            if (m.TryGetValue("assets", out assets))
+                foreach (System.Collections.Generic.Dictionary<string, object> a in (System.Collections.IEnumerable)assets)
+                {
+                    object name, url, digest;
+                    if (!a.TryGetValue("name", out name) || !((string)name).EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (a.TryGetValue("browser_download_url", out url)) r.ZipUrl = (string)url;
+                    if (a.TryGetValue("digest", out digest) && digest is string && ((string)digest).StartsWith("sha256:"))
+                        r.Sha256 = ((string)digest).Substring(7).ToLowerInvariant();
+                    break;
+                }
+            return r.ZipUrl == null ? null : r;
+        }
+
+        /// Baixa, confere e instala por cima da pasta do app. Depois disso é só reiniciar.
+        public static async Task InstallAsync(Release r)
+        {
+            var uri = new Uri(r.ZipUrl);
+            bool testUrl = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("POKEIDLEMULTI_UPDATE_URL"));
+            if (!testUrl && (uri.Scheme != "https" || !(uri.Host == "github.com" || uri.Host.EndsWith(".githubusercontent.com"))))
+                throw new InvalidOperationException("endereço de download inesperado: " + uri.Host);
+            byte[] zip;
+            using (var wc = new System.Net.WebClient())
+            {
+                wc.Headers.Add("User-Agent", "PokeIdleMulti-updater");
+                zip = await wc.DownloadDataTaskAsync(uri);
+            }
+            if (r.Sha256 != null)
+                using (var h = System.Security.Cryptography.SHA256.Create())
+                    if (BitConverter.ToString(h.ComputeHash(zip)).Replace("-", "").ToLowerInvariant() != r.Sha256)
+                        throw new InvalidOperationException("o arquivo baixado não confere (SHA-256)");
+
+            string tmp = Path.Combine(Config.AppDir, "update-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(tmp);
+                File.WriteAllBytes(tmp + ".zip", zip);
+                System.IO.Compression.ZipFile.ExtractToDirectory(tmp + ".zip", tmp);
+                // o zip pode ter os arquivos na raiz ou dentro de uma pasta
+                string src = tmp;
+                if (!File.Exists(Path.Combine(src, "PokeIdleMulti.exe")))
+                {
+                    var subs = Directory.GetDirectories(tmp);
+                    if (subs.Length == 1 && File.Exists(Path.Combine(subs[0], "PokeIdleMulti.exe"))) src = subs[0];
+                    else throw new InvalidOperationException("o pacote não contém o PokeIdleMulti.exe");
+                }
+                await Task.Run(delegate { Replace(src, AppDir); });
+            }
+            finally
+            {
+                try { if (Directory.Exists(tmp)) Directory.Delete(tmp, true); } catch { }
+                try { if (File.Exists(tmp + ".zip")) File.Delete(tmp + ".zip"); } catch { }
+            }
+        }
+
+        static void Replace(string src, string dst)
+        {
+            var moved = new System.Collections.Generic.List<string[]>(); // {destino, .old}
+            var created = new System.Collections.Generic.List<string>();
+            try
+            {
+                foreach (var f in Directory.GetFiles(src, "*", SearchOption.AllDirectories))
+                {
+                    string rel = f.Substring(src.Length).TrimStart('\\');
+                    string target = Path.Combine(dst, rel);
+                    Directory.CreateDirectory(Path.GetDirectoryName(target));
+                    if (File.Exists(target))
+                    {
+                        string old = target + ".old";
+                        for (int i = 2; File.Exists(old); i++)
+                        {
+                            try { File.Delete(old); } catch { old = target + "." + i + ".old"; }
+                        }
+                        File.Move(target, old);
+                        moved.Add(new[] { target, old });
+                    }
+                    else created.Add(target);
+                    File.Copy(f, target);
+                }
+            }
+            catch
+            {
+                foreach (var c in created) try { File.Delete(c); } catch { }
+                for (int i = moved.Count - 1; i >= 0; i--)
+                    try { if (File.Exists(moved[i][0])) File.Delete(moved[i][0]); File.Move(moved[i][1], moved[i][0]); } catch { }
+                throw;
+            }
+        }
+
+        /// Apaga os *.old de uma atualização anterior (já não estão mais em uso).
+        public static void CleanupOld()
+        {
+            try
+            {
+                foreach (var f in Directory.GetFiles(AppDir, "*.old", SearchOption.AllDirectories))
+                    try { File.Delete(f); } catch { }
+            }
+            catch { }
+        }
+
+        public static void Restart()
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo(Application.ExecutablePath,
+                "--wait-pid " + System.Diagnostics.Process.GetCurrentProcess().Id) { UseShellExecute = false, WorkingDirectory = AppDir };
+            System.Diagnostics.Process.Start(psi);
         }
     }
 
@@ -799,8 +961,11 @@ namespace PokeIdleMulti
             if (Math.Abs(Web.ZoomFactor - z) > 0.0005) Web.ZoomFactor = z;
         }
 
-        public async Task InitAsync(CoreWebView2Environment env)
+        // Sempre pede o ambiente ao MainForm: se o navegador inteiro fechou (todas as contas
+        // descarregadas) ou caiu, ele cria um novo em vez de usar um que já morreu.
+        public async Task InitAsync()
         {
+            var env = await owner.GetEnvAsync();
             this.env = env;
             restoredScroll = false;
             var opts = env.CreateCoreWebView2ControllerOptions();
@@ -824,7 +989,7 @@ namespace PokeIdleMulti
             await core.AddScriptToExecuteOnDocumentCreatedAsync(VolumeJs);
             core.DOMContentLoaded += delegate { ApplyFps(); };
             ApplyMotion();
-            core.NavigationStarting += delegate { ApplyMotion(); };
+            core.NavigationStarting += delegate { ApplyMotion(); notLoginSince = DateTime.MaxValue; };
 
             // Popups (ex.: login) abrem dentro do mesmo painel em vez de criar outra janela.
             core.NewWindowRequested += delegate(object o, CoreWebView2NewWindowRequestedEventArgs e)
@@ -843,6 +1008,16 @@ namespace PokeIdleMulti
                 if (!restoredScroll && e.IsSuccess) { restoredScroll = true; RestoreScroll(); }
             };
             core.IsMutedChanged += delegate { UpdateMuteBtn(); };
+            core.ProcessFailed += delegate(object o, CoreWebView2ProcessFailedEventArgs e)
+            {
+                var kind = e.ProcessFailedKind;
+                // navegador inteiro: o MainForm recria o ambiente e todas as contas
+                if (kind == CoreWebView2ProcessFailedKind.BrowserProcessExited) return;
+                // só a página desta conta travou ou fechou (o captcha e outros iframes se recuperam sozinhos)
+                if (kind != CoreWebView2ProcessFailedKind.RenderProcessExited && kind != CoreWebView2ProcessFailedKind.RenderProcessUnresponsive) return;
+                Log("processo da página falhou: " + kind + " / " + e.Reason);
+                BeginInvoke((Action)delegate { RecoverPage(core, kind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive); });
+            };
             Web.ZoomFactorChanged += delegate { ApplyScale(); }; // se algo mexer no zoom, volta ao valor fixo
 
             FitView();
@@ -989,7 +1164,7 @@ namespace PokeIdleMulti
                 {
                     frozenReason = null;
                     Log("exibida de novo -> recarregando");
-                    await InitAsync(env);
+                    await InitAsync();
                 }
                 catch (Exception ex) { Log("erro ao recriar: " + ex.Message); }
                 finally { freezeBusy = false; UpdateStatus(); }
@@ -1015,12 +1190,10 @@ namespace PokeIdleMulti
                 }
                 // Só conta como "tela de login" se o campo de senha estiver realmente na tela
                 // (o jogo mantém formulários escondidos no DOM mesmo logado).
-                var check = core.ExecuteScriptAsync(
-                    "[].some.call(document.querySelectorAll('input[type=password]'),function(i){" +
-                    "var r=i.getBoundingClientRect(),s=getComputedStyle(i);" +
-                    "return r.width>0&&r.height>0&&s.visibility!='hidden'&&s.display!='none'&&i.offsetParent!==null;})");
-                if (await Task.WhenAny(check, Task.Delay(3000)) != check) { Log("check timeout"); return; } // tenta no próximo ciclo
-                if (check.Result == "true" && !Web.Visible)
+                var atLogin = await IsLoginScreenAsync(core);
+                if (!atLogin.HasValue) { Log("check timeout"); return; } // tenta no próximo ciclo
+                NoteLoginState(atLogin.Value);
+                if (atLogin.Value && !Web.Visible)
                 {
                     // Tela de login oculta: descarrega a página inteira (libera RAM e acaba com o
                     // captcha). Ao exibir a conta de novo, a página é recarregada.
@@ -1042,6 +1215,88 @@ namespace PokeIdleMulti
                 freezeBusy = false;
                 UpdateStatus();
             }
+        }
+
+
+        // ---------- recuperação automática ----------
+        readonly System.Collections.Generic.List<DateTime> recoveries = new System.Collections.Generic.List<DateTime>();
+
+        void RecoverPage(CoreWebView2 core, bool unresponsive)
+        {
+            if (core != Web.CoreWebView2) return; // já foi recriada
+            recoveries.RemoveAll(delegate(DateTime t) { return (DateTime.Now - t).TotalMinutes > 10; });
+            if (recoveries.Count >= 3)
+            {
+                owner.Notify(Title + " travou de novo", "Ela já foi recarregada 3 vezes em 10 minutos. Recarregue manualmente quando quiser (botão ⟳).", ToolTipIcon.Warning);
+                return;
+            }
+            recoveries.Add(DateTime.Now);
+            try { core.Reload(); } catch { var ig = RecreateAsync(); }
+            owner.Notify(Title + (unresponsive ? " parou de responder" : " fechou sozinha"), "A página foi recarregada automaticamente.", ToolTipIcon.Info);
+        }
+
+        // Todo o navegador caiu: recria esta conta no ambiente novo.
+        public async Task RecoverBrowserAsync()
+        {
+            if (env == null) return;
+            frozenReason = null;
+            Unload();
+            Web.Visible = !lastHidden || !owner.Cfg.PauseHidden;
+            try { await InitAsync(); } catch (Exception ex) { Log("erro ao recuperar: " + ex.Message); }
+            SetHiddenState(lastHidden);
+        }
+
+        public string Title { get { string n = owner.Cfg.Names[Index]; return string.IsNullOrWhiteSpace(n) ? "Conta " + (Index + 1) : n; } }
+
+        // ---------- conta deslogada ----------
+        // true = logada, false = na tela de login, null = ainda não se sabe
+        bool? loggedIn;
+
+        const string LoginCheckJs =
+            "document.readyState!='complete'?'loading':[].some.call(document.querySelectorAll('input[type=password]'),function(i){" +
+            "var r=i.getBoundingClientRect(),s=getComputedStyle(i);" +
+            "return r.width>0&&r.height>0&&s.visibility!='hidden'&&s.display!='none'&&i.offsetParent!==null;})";
+
+        // null se não deu para checar agora
+        async Task<bool?> IsLoginScreenAsync(CoreWebView2 core)
+        {
+            var check = core.ExecuteScriptAsync(LoginCheckJs);
+            if (await Task.WhenAny(check, Task.Delay(3000)) != check) return null;
+            if (check.Result == "true") return true;
+            if (check.Result == "\"loading\"") { notLoginSince = DateTime.MaxValue; return null; }
+            if (check.Result == "false") return false;
+            return null;
+        }
+
+        DateTime notLoginSince = DateTime.MaxValue;
+
+        // Só conta como "logada" depois de 30 s seguidos sem a tela de login (enquanto a página
+        // carrega, o formulário ainda não apareceu e isso não pode virar um aviso falso).
+        void NoteLoginState(bool atLogin)
+        {
+            if (atLogin)
+            {
+                if (loggedIn == true)
+                    owner.NotifyLoggedOut(Title);
+                loggedIn = false;
+                notLoginSince = DateTime.MaxValue;
+                return;
+            }
+            if (notLoginSince == DateTime.MaxValue) notLoginSince = DateTime.Now;
+            if ((DateTime.Now - notLoginSince).TotalSeconds >= 30) loggedIn = true;
+        }
+
+        // Chamado periodicamente para contas exibidas (as ocultas são vistas por UpdateFreezeAsync).
+        public async Task CheckLoginAsync()
+        {
+            var core = Web.CoreWebView2;
+            if (core == null || core.IsSuspended) return;
+            try
+            {
+                var r = await IsLoginScreenAsync(core);
+                if (r.HasValue) NoteLoginState(r.Value);
+            }
+            catch { }
         }
 
         // Destrói o WebView desta conta (o Chromium fecha o processo dela) e deixa um novo,
@@ -1068,11 +1323,11 @@ namespace PokeIdleMulti
             SetFpsText("");
         }
 
-        public async Task ReopenAsync(CoreWebView2Environment env)
+        public async Task ReopenAsync()
         {
             Web.Visible = true;
             frozenReason = null;
-            try { await InitAsync(env); } catch (Exception ex) { Log("erro ao reabrir: " + ex.Message); }
+            try { await InitAsync(); } catch (Exception ex) { Log("erro ao reabrir: " + ex.Message); }
             SetHiddenState(lastHidden);
         }
 
@@ -1084,7 +1339,7 @@ namespace PokeIdleMulti
             Unload();
             Web.Visible = vis;
             frozenReason = null;
-            try { await InitAsync(env); } catch (Exception ex) { Log("erro ao recriar: " + ex.Message); }
+            try { await InitAsync(); } catch (Exception ex) { Log("erro ao recriar: " + ex.Message); }
             SetHiddenState(lastHidden);
         }
 
@@ -1189,15 +1444,17 @@ namespace PokeIdleMulti
         public readonly ToolTip Tips = new ToolTip();
         readonly Pane[] panes = new Pane[4];
         readonly Panel stage;
-        readonly TextBox urlBox;
-        readonly CheckBox pauseChk;
-        readonly ComboBox fpsBox;
+        readonly ContextMenuStrip settingsMenu;
+        readonly Button gridBtn, updateBtn;
+        readonly Label statusLbl;
         readonly System.Windows.Forms.Timer saveTimer = new System.Windows.Forms.Timer { Interval = 1000 };
         readonly System.Windows.Forms.Timer scrollTimer = new System.Windows.Forms.Timer { Interval = 5000 };
         readonly NotifyIcon tray;
         readonly System.Windows.Forms.Timer memTimer = new System.Windows.Forms.Timer { Interval = 5000 };
         readonly System.Windows.Forms.Timer fpsTimer = new System.Windows.Forms.Timer { Interval = 1000 };
         CoreWebView2Environment env;
+        bool envDead;
+        Task<CoreWebView2Environment> envTask;
         DateTime lastTrim = DateTime.Now; // nada de limpeza enquanto as páginas ainda carregam
         bool trimNow;
         readonly Icon appIcon;
@@ -1216,18 +1473,19 @@ namespace PokeIdleMulti
             Icon = appIcon;
             RestoreWindowBounds();
 
-            // quebra em mais linhas se a janela for estreita, em vez de esconder opções
+            // Barra de cima compacta: só as ações do dia a dia; o resto fica em ⚙ Configurações.
             var top = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Color.FromArgb(28, 30, 36), WrapContents = true, Padding = new Padding(4, 4, 4, 4) };
-            var lbl = new Label { Text = "Página inicial:", AutoSize = true, ForeColor = Color.Gainsboro, Margin = new Padding(2, 5, 4, 0) };
-            urlBox = new TextBox { Width = 240, Text = Cfg.Url, BackColor = Color.FromArgb(45, 47, 55), ForeColor = Color.White, BorderStyle = BorderStyle.FixedSingle };
-            urlBox.KeyDown += delegate(object o, KeyEventArgs e) { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; ApplyUrl(); } };
-            top.Controls.Add(lbl);
-            top.Controls.Add(urlBox);
-            top.Controls.Add(TopBtn("Abrir em todas", delegate { ApplyUrl(); }));
-            top.Controls.Add(TopBtn("Recarregar todas", delegate { ReloadAll(); }));
+            var settingsBtn = TopBtn("⚙ Configurações", null);
+            settingsMenu = new ContextMenuStrip();
+            settingsMenu.Opening += delegate { BuildSettingsMenu(settingsMenu.Items, false); };
+            settingsBtn.Click += delegate { settingsMenu.Show(settingsBtn, new Point(0, settingsBtn.Height)); };
+            top.Controls.Add(settingsBtn);
+            top.Controls.Add(TopBtn("⟳ Recarregar todas", delegate { ReloadAll(); }));
             muteAllBtn = TopBtn("Mutar todas", delegate { ToggleMuteAll(); });
             top.Controls.Add(muteAllBtn);
-            top.Controls.Add(TopBtn("Grade", delegate { SetFocus(-1); }));
+            gridBtn = TopBtn("▦ Grade", delegate { SetFocus(-1); });
+            Tips.SetToolTip(gridBtn, "Volta para a grade com todas as contas (Ctrl+0). Ctrl+1..4 foca uma conta.");
+            top.Controls.Add(gridBtn);
             var allViewBtn = TopBtn("👁 Todas", delegate
             {
                 bool anyOn = false;
@@ -1236,61 +1494,14 @@ namespace PokeIdleMulti
             });
             Tips.SetToolTip(allViewBtn, "Liga/desliga a visualização de todas as contas (elas continuam rodando).");
             top.Controls.Add(allViewBtn);
-            top.Controls.Add(TopBtn("Ir p/ bandeja", delegate { HideToTray(); }));
-            var countLbl = new Label { Text = "Contas:", AutoSize = true, ForeColor = Color.Gainsboro, Margin = new Padding(10, 5, 2, 0) };
-            var countBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 40, FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(45, 47, 55), ForeColor = Color.White, Margin = new Padding(0, 1, 0, 0) };
-            for (int n = 1; n <= 4; n++) countBox.Items.Add(n.ToString());
-            countBox.SelectedItem = Cfg.Count.ToString();
-            countBox.SelectedIndexChanged += async delegate
-            {
-                countBox.Enabled = false;
-                try { await SetCountAsync(int.Parse((string)countBox.SelectedItem)); }
-                finally { countBox.Enabled = true; }
-            };
-            Tips.SetToolTip(countBox, "Quantas contas abrir (máximo 4 por usuário).\nAs contas desativadas são fechadas, mas o login delas fica salvo.");
-            top.Controls.Add(countLbl);
-            top.Controls.Add(countBox);
-            var fpsLbl = new Label { Text = "FPS:", AutoSize = true, ForeColor = Color.Gainsboro, Margin = new Padding(10, 5, 2, 0) };
-            fpsBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 52, FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(45, 47, 55), ForeColor = Color.White, Margin = new Padding(0, 1, 0, 0) };
-            foreach (var f in new[] { 10, 15, 20, 30, 60, 240 }) fpsBox.Items.Add(f == 240 ? "máx" : f.ToString());
-            fpsBox.SelectedItem = Cfg.Fps >= 240 ? "máx" : Cfg.Fps.ToString();
-            if (fpsBox.SelectedIndex < 0) fpsBox.SelectedItem = "30";
-            fpsBox.SelectedIndexChanged += delegate
-            {
-                string v = (string)fpsBox.SelectedItem;
-                Cfg.Fps = v == "máx" ? 240 : int.Parse(v);
-                foreach (var p in Active) p.ApplyFps();
-                SaveSoon();
-            };
-            Tips.SetToolTip(fpsBox, "Limite de quadros por segundo de cada conta. Menos FPS = menos CPU/GPU. Não altera a velocidade do jogo.");
-            top.Controls.Add(fpsLbl);
-            top.Controls.Add(fpsBox);
-            var resLbl = new Label { Text = "Resolução:", AutoSize = true, ForeColor = Color.Gainsboro, Margin = new Padding(10, 5, 2, 0) };
-            var resBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 58, FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(45, 47, 55), ForeColor = Color.White, Margin = new Padding(0, 1, 0, 0) };
-            foreach (var r in new[] { 100, 75, 50, 35 }) resBox.Items.Add(r + "%");
-            resBox.SelectedItem = Cfg.RenderScale + "%";
-            if (resBox.SelectedIndex < 0) resBox.SelectedItem = "100%";
-            resBox.SelectedIndexChanged += async delegate
-            {
-                int v = int.Parse(((string)resBox.SelectedItem).TrimEnd('%'));
-                if (v == Cfg.RenderScale) return;
-                Cfg.RenderScale = v;
-                SaveSoon();
-                resBox.Enabled = false;
-                try { foreach (var p in Active) await p.RecreateAsync(); }
-                finally { resBox.Enabled = true; }
-            };
-            Tips.SetToolTip(resBox, "Resolução interna das contas. Abaixo de 100% a página é desenhada em menos pixels e ampliada na tela:\nmenos GPU, imagem um pouco mais borrada. Mudar recarrega as contas.");
-            top.Controls.Add(resLbl);
-            top.Controls.Add(resBox);
-            pauseChk = new CheckBox { Text = "Pausar desenho das ocultas", Checked = Cfg.PauseHidden, ForeColor = Color.Gainsboro, AutoSize = true, Margin = new Padding(10, 5, 0, 0) };
-            pauseChk.CheckedChanged += delegate { Cfg.PauseHidden = pauseChk.Checked; LayoutPanes(); SaveSoon(); };
-            Tips.SetToolTip(pauseChk, "Na bandeja (e nas contas cobertas pelo modo foco) a página para de ser desenhada: quase zero GPU/CPU.\nO jogo continua aberto e conectado, como uma aba em segundo plano do navegador.\nDesmarque só se alguma conta parar de progredir na bandeja.");
-            top.Controls.Add(pauseChk);
-            var motionChk = new CheckBox { Text = "Menos animações", Checked = Cfg.ReduceMotion, ForeColor = Color.Gainsboro, AutoSize = true, Margin = new Padding(10, 5, 0, 0) };
-            motionChk.CheckedChanged += delegate { Cfg.ReduceMotion = motionChk.Checked; foreach (var p in Active) p.ApplyMotion(); SaveSoon(); };
-            Tips.SetToolTip(motionChk, "Ativa o modo \"reduzir movimento\" que o próprio site suporta: desliga estrelas, partículas e brilhos decorativos.\nÉ o que mais reduz CPU/GPU com a janela aberta.");
-            top.Controls.Add(motionChk);
+            top.Controls.Add(TopBtn("⤓ Bandeja", delegate { HideToTray(); }));
+            updateBtn = TopBtn("", delegate { var ig = InstallUpdateAsync(); });
+            updateBtn.BackColor = Color.FromArgb(40, 110, 60);
+            updateBtn.Visible = false;
+            top.Controls.Add(updateBtn);
+            statusLbl = new Label { AutoSize = true, ForeColor = Color.FromArgb(150, 150, 160), Margin = new Padding(12, 5, 0, 0) };
+            top.Controls.Add(statusLbl);
+            UpdateStatusText();
 
             stage = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(50, 52, 60) };
             for (int i = 0; i < 4; i++)
@@ -1302,25 +1513,16 @@ namespace PokeIdleMulti
             Controls.Add(stage);
             Controls.Add(top);
 
-            // Bandeja do sistema
+            // Bandeja do sistema: o mesmo menu de configurações, montado na hora de abrir
             var menu = new ContextMenuStrip();
-            menu.Items.Add("Mostrar janela", null, delegate { ShowFromTray(); });
-            muteAllItem = (ToolStripMenuItem)menu.Items.Add("Mutar todas", null, delegate { ToggleMuteAll(); });
-            UpdateMuteAllBtn();
-            menu.Items.Add("Recarregar todas", null, delegate { ReloadAll(); });
-            menu.Items.Add(new ToolStripSeparator());
-            var freezeItem = new ToolStripMenuItem("Congelar contas na bandeja (CPU ~0)") { Checked = Cfg.FreezeInTray, CheckOnClick = true };
-            freezeItem.ToolTipText = "Na bandeja, todas as páginas ficam totalmente pausadas (nenhum script roda).\nAo abrir a janela elas continuam de onde pararam.\nUse só se o jogo calcula o progresso no servidor/offline.";
-            freezeItem.CheckedChanged += delegate { Cfg.FreezeInTray = freezeItem.Checked; SaveSoon(); foreach (var p in Active) { var ig = p.UpdateFreezeAsync(); } };
-            menu.Items.Add(freezeItem);
-            var autoItem = new ToolStripMenuItem("Iniciar com o Windows (na bandeja)") { Checked = Autostart.IsEnabled(), CheckOnClick = true };
-            autoItem.CheckedChanged += delegate { Autostart.Set(autoItem.Checked); };
-            menu.Items.Add(autoItem);
-            menu.Items.Add("Verificar atualização da extensão /hunt", null, async delegate { await CheckHuntUpdateAsync(true); });
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Sair (fecha todas as contas)", null, delegate { ExitApp(); });
-            ((ToolStripMenuItem)menu.Items[0]).Font = new Font(menu.Font, FontStyle.Bold);
+            menu.Opening += delegate { BuildSettingsMenu(menu.Items, true); };
+            menu.Items.Add("-"); // precisa de algum item para o menu abrir
             tray = new NotifyIcon { Icon = appIcon, Text = TrayText(), Visible = true, ContextMenuStrip = menu };
+            tray.BalloonTipClicked += delegate
+            {
+                if (balloonIsUpdate) { var ig = InstallUpdateAsync(); }
+                else ShowFromTray();
+            };
             tray.MouseClick += delegate(object o, MouseEventArgs e) { if (e.Button == MouseButtons.Left) ToggleTray(); };
 
             saveTimer.Tick += delegate { saveTimer.Stop(); Cfg.Save(); };
@@ -1337,7 +1539,7 @@ namespace PokeIdleMulti
             {
                 foreach (var p in Active)
                 {
-                    if (p.IsShown) await p.CaptureScrollAsync();
+                    if (p.IsShown) { await p.CaptureScrollAsync(); await p.CheckLoginAsync(); }
                     else await p.UpdateFreezeAsync(); // ex.: conta deslogou enquanto oculta
                 }
             };
@@ -1347,6 +1549,7 @@ namespace PokeIdleMulti
             Shown += async delegate
             {
                 if (this.startInTray) HideToTray();
+                DumpMenuForTest();
                 await InitWebViews();
             };
             LayoutPanes();
@@ -1377,41 +1580,92 @@ namespace PokeIdleMulti
             return b;
         }
 
+        CoreWebView2EnvironmentOptions EnvOptions()
+        {
+            var envOpts = new CoreWebView2EnvironmentOptions();
+            // Contas ocultas: timers limitados a 1x/s (como aba de fundo do Chrome), mas sem o
+            // "intensive throttling" de 1x/min. Com "Pausar desenho das ocultas" desmarcado,
+            // nada é limitado. Também desliga extras do Edge que só gastam RAM/CPU.
+            envOpts.AdditionalBrowserArguments =
+                (Cfg.PauseHidden ? "" : "--disable-background-timer-throttling ") +
+                "--disable-backgrounding-occluded-windows " +
+                // NÃO desligar o isolamento por site (--disable-site-isolation-trials / site-per-process):
+                // com o captcha da Cloudflare no mesmo processo da página, a verificação falha.
+                // caches/texturas menores e V8 priorizando memória (testado: -14% RAM, mesma CPU)
+                "--enable-low-end-device-mode --js-flags=--optimize-for-size " +
+                "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,msSmartScreenProtection,msWebOOUI,msPdfOOUI,Translate,AutofillServerCommunication " +
+                // cache do site no SSD (até 1 GB): imagens/scripts vêm do disco em vez de ficar na RAM
+                "--disk-cache-size=1073741824 " +
+                "--no-first-run --disable-sync --disable-component-update " +
+                (Environment.GetEnvironmentVariable("POKEIDLEMULTI_EXTRA_ARGS") ?? "");
+            string argsOverride = Environment.GetEnvironmentVariable("POKEIDLEMULTI_ARGS_OVERRIDE"); // só para testes
+            if (argsOverride != null) envOpts.AdditionalBrowserArguments = argsOverride;
+            envOpts.AreBrowserExtensionsEnabled = true;
+            return envOpts;
+        }
+
+        // Um único ambiente = um único browser process para todas as contas. Se ele fechar
+        // (todas as contas descarregadas) ou cair, o próximo pedido cria outro.
+        public Task<CoreWebView2Environment> GetEnvAsync()
+        {
+            if (env != null && !envDead) return Task.FromResult(env);
+            if (envTask == null) envTask = CreateEnvAsync();
+            return envTask;
+        }
+
+        async Task<CoreWebView2Environment> CreateEnvAsync()
+        {
+            try
+            {
+                var e = await CoreWebView2Environment.CreateAsync(null, Config.DataDir, EnvOptions());
+                e.BrowserProcessExited += delegate(object o, CoreWebView2BrowserProcessExitedEventArgs a)
+                {
+                    if (o != env) return;
+                    envDead = true;
+                    if (a.BrowserProcessExitKind == CoreWebView2BrowserProcessExitKind.Failed && !exiting)
+                        BeginInvoke((Action)delegate { var ig = RecoverBrowserAsync(); });
+                };
+                env = e;
+                envDead = false;
+                return e;
+            }
+            finally { envTask = null; }
+        }
+
+        readonly System.Collections.Generic.List<DateTime> browserCrashes = new System.Collections.Generic.List<DateTime>();
+
+        async Task RecoverBrowserAsync()
+        {
+            browserCrashes.RemoveAll(delegate(DateTime t) { return (DateTime.Now - t).TotalMinutes > 10; });
+            if (browserCrashes.Count >= 3)
+            {
+                Notify("O navegador caiu de novo", "Ele já foi reaberto 3 vezes em 10 minutos. Use \"Recarregar todas\" ou reabra o app.", ToolTipIcon.Error);
+                return;
+            }
+            browserCrashes.Add(DateTime.Now);
+            Notify("O navegador interno caiu", "As contas estão sendo reabertas automaticamente.", ToolTipIcon.Warning);
+            foreach (var p in Active) await p.RecoverBrowserAsync();
+            LayoutPanes();
+        }
+
         async Task InitWebViews()
         {
             try
             {
-                var envOpts = new CoreWebView2EnvironmentOptions();
-                // Contas ocultas: timers limitados a 1x/s (como aba de fundo do Chrome), mas sem o
-                // "intensive throttling" de 1x/min. Com "Pausar desenho das ocultas" desmarcado,
-                // nada é limitado. Também desliga extras do Edge que só gastam RAM/CPU.
-                envOpts.AdditionalBrowserArguments =
-                    (Cfg.PauseHidden ? "" : "--disable-background-timer-throttling ") +
-                    "--disable-backgrounding-occluded-windows " +
-                    // NÃO desligar o isolamento por site (--disable-site-isolation-trials / site-per-process):
-                    // com o captcha da Cloudflare no mesmo processo da página, a verificação falha.
-                    // caches/texturas menores e V8 priorizando memória (testado: -14% RAM, mesma CPU)
-                    "--enable-low-end-device-mode --js-flags=--optimize-for-size " +
-                    "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,msSmartScreenProtection,msWebOOUI,msPdfOOUI,Translate,AutofillServerCommunication " +
-                    // cache do site no SSD (até 1 GB): imagens/scripts vêm do disco em vez de ficar na RAM
-                    "--disk-cache-size=1073741824 " +
-                    "--no-first-run --disable-sync --disable-component-update " +
-                    (Environment.GetEnvironmentVariable("POKEIDLEMULTI_EXTRA_ARGS") ?? "");
-                string argsOverride = Environment.GetEnvironmentVariable("POKEIDLEMULTI_ARGS_OVERRIDE"); // só para testes
-                if (argsOverride != null) envOpts.AdditionalBrowserArguments = argsOverride;
-                // Um único ambiente = um único browser process para as 4 contas.
-                envOpts.AreBrowserExtensionsEnabled = true;
                 HuntUpdater.Cleanup();
-                env = await CoreWebView2Environment.CreateAsync(null, Config.DataDir, envOpts);
-                foreach (var p in Active) await p.InitAsync(env);
+                await GetEnvAsync();
+                foreach (var p in Active) await p.InitAsync();
                 LayoutPanes();
                 scrollTimer.Start();
                 lastTrim = DateTime.Now.AddSeconds(-90); // 1ª limpeza ~30 s depois de carregar as contas
-                // atualização da extensão: 20 s depois de abrir e depois a cada 6 h
+                // atualizações: extensão /hunt a cada 6 h e o app a cada 12 h (a 1ª ~20 s depois de abrir)
                 huntUpdateTimer.Tick += async delegate { await CheckHuntUpdateAsync(false); };
                 huntUpdateTimer.Start();
+                appUpdateTimer.Tick += async delegate { await CheckAppUpdateAsync(false); };
+                appUpdateTimer.Start();
                 await Task.Delay(20000);
                 await CheckHuntUpdateAsync(false);
+                await CheckAppUpdateAsync(false);
             }
             catch (WebView2RuntimeNotFoundException)
             {
@@ -1424,15 +1678,258 @@ namespace PokeIdleMulti
             }
         }
 
-        void ApplyUrl()
+        // ---------- avisos ----------
+        bool balloonIsUpdate;
+        DateTime lastBalloon = DateTime.MinValue;
+
+        public void Notify(string title, string text, ToolTipIcon icon)
         {
-            string u = urlBox.Text.Trim();
-            if (u.Length == 0) u = Program.DefaultUrl;
-            if (!u.Contains("://")) u = "https://" + u;
-            urlBox.Text = u;
-            Cfg.Url = u;
-            Cfg.Save();
-            foreach (var p in Active) p.Navigate(u);
+            balloonIsUpdate = false;
+            lastBalloon = DateTime.Now;
+            string log = Environment.GetEnvironmentVariable("POKEIDLEMULTI_LOG"); // só para testes
+            if (!string.IsNullOrEmpty(log)) try { File.AppendAllText(log, DateTime.Now.ToString("HH:mm:ss") + " AVISO: " + title + " | " + text + Environment.NewLine); } catch { }
+            tray.ShowBalloonTip(6000, title, text, icon);
+        }
+
+        // Várias contas deslogando juntas viram um aviso só (a bandeja mostra um balão por vez).
+        readonly System.Collections.Generic.List<string> loggedOut = new System.Collections.Generic.List<string>();
+        System.Windows.Forms.Timer logoutTimer;
+
+        public void NotifyLoggedOut(string name)
+        {
+            if (!loggedOut.Contains(name)) loggedOut.Add(name);
+            if (logoutTimer == null)
+            {
+                logoutTimer = new System.Windows.Forms.Timer { Interval = 3000 };
+                logoutTimer.Tick += delegate
+                {
+                    logoutTimer.Stop();
+                    if (loggedOut.Count == 1)
+                        Notify(loggedOut[0] + " saiu da conta", "Ela voltou para a tela de login. Abra o app para entrar de novo.", ToolTipIcon.Warning);
+                    else if (loggedOut.Count > 1)
+                        Notify(loggedOut.Count + " contas saíram", string.Join(", ", loggedOut.ToArray()) + " voltaram para a tela de login. Abra o app para entrar de novo.", ToolTipIcon.Warning);
+                    loggedOut.Clear();
+                };
+            }
+            logoutTimer.Stop();
+            logoutTimer.Start();
+        }
+
+        // ---------- menu Configurações (botão ⚙ e bandeja) ----------
+        // Montado a cada abertura, assim os dois menus sempre mostram o estado atual.
+        void BuildSettingsMenu(ToolStripItemCollection items, bool forTray)
+        {
+            items.Clear();
+            if (forTray)
+            {
+                var show = new ToolStripMenuItem(inTray ? "Mostrar janela" : "Ir para a bandeja", null, delegate { ToggleTray(); });
+                show.Font = new Font(show.Font, FontStyle.Bold);
+                items.Add(show);
+                bool allMuted = true;
+                for (int k = 0; k < Cfg.Count; k++) if (!Cfg.Muted[k]) allMuted = false;
+                items.Add(allMuted ? "Desmutar todas" : "Mutar todas", null, delegate { ToggleMuteAll(); });
+                items.Add("Recarregar todas", null, delegate { ReloadAll(); });
+                items.Add(new ToolStripSeparator());
+            }
+
+            var count = new ToolStripMenuItem("Contas abertas");
+            for (int n = 1; n <= 4; n++)
+            {
+                int v = n;
+                count.DropDownItems.Add(new ToolStripMenuItem(n.ToString(), null, async delegate { await SetCountAsync(v); }) { Checked = Cfg.Count == n });
+            }
+            count.ToolTipText = "Quantas contas abrir (máximo 4 por usuário). As desativadas fecham, mas o login delas fica salvo.";
+            items.Add(count);
+
+            var fps = new ToolStripMenuItem("Limite de FPS");
+            foreach (var f in new[] { 10, 15, 20, 30, 60, 240 })
+            {
+                int v = f;
+                fps.DropDownItems.Add(new ToolStripMenuItem(f == 240 ? "Sem limite" : f + " fps", null, delegate { SetFps(v); }) { Checked = Cfg.Fps == f });
+            }
+            fps.ToolTipText = "Menos FPS = menos CPU/GPU. Não altera a velocidade do jogo.";
+            items.Add(fps);
+
+            var res = new ToolStripMenuItem("Resolução interna");
+            foreach (var r in new[] { 100, 75, 50, 35 })
+            {
+                int v = r;
+                res.DropDownItems.Add(new ToolStripMenuItem(r + "%" + (r == 100 ? " (nítida)" : ""), null, async delegate { await SetRenderScaleAsync(v); }) { Checked = Cfg.RenderScale == r });
+            }
+            res.ToolTipText = "Abaixo de 100% a página é desenhada em menos pixels e ampliada: menos GPU, imagem mais borrada. Recarrega as contas.";
+            items.Add(res);
+            items.Add(new ToolStripSeparator());
+
+            AddCheck(items, "Pausar desenho das contas ocultas", Cfg.PauseHidden,
+                "Na bandeja e atrás do modo foco as contas param de desenhar: quase zero GPU/CPU. O jogo continua rodando.",
+                delegate(bool on) { Cfg.PauseHidden = on; LayoutPanes(); SaveSoon(); });
+            AddCheck(items, "Menos animações", Cfg.ReduceMotion,
+                "Liga o \"reduzir movimento\" do próprio site: corta partículas e brilhos decorativos.",
+                delegate(bool on) { Cfg.ReduceMotion = on; foreach (var p in Active) p.ApplyMotion(); SaveSoon(); });
+            AddCheck(items, "Congelar contas na bandeja (CPU ~0)", Cfg.FreezeInTray,
+                "Na bandeja as páginas ficam totalmente pausadas. Use só se o jogo calcula o progresso no servidor.",
+                delegate(bool on) { Cfg.FreezeInTray = on; SaveSoon(); foreach (var p in Active) { var ig = p.UpdateFreezeAsync(); } });
+            AddCheck(items, "Iniciar com o Windows (na bandeja)", Autostart.IsEnabled(), null,
+                delegate(bool on) { Autostart.Set(on); });
+            items.Add(new ToolStripSeparator());
+
+            items.Add("Página inicial: " + Cfg.Url + "...", null, delegate { EditHomeUrl(); });
+            items.Add("Abrir a página inicial em todas", null, delegate { foreach (var p in Active) p.Navigate(Cfg.Url); });
+            items.Add(new ToolStripSeparator());
+            items.Add(pendingUpdate != null ? "Atualizar o app para " + pendingUpdate.Tag : "Verificar atualização do app", null,
+                async delegate { if (pendingUpdate != null) await InstallUpdateAsync(); else await CheckAppUpdateAsync(true); });
+            items.Add("Verificar atualização da extensão /hunt", null, async delegate { await CheckHuntUpdateAsync(true); });
+            items.Add(new ToolStripMenuItem("PokeIdle Multi v" + Program.Version) { Enabled = false });
+            if (forTray)
+            {
+                items.Add(new ToolStripSeparator());
+                items.Add("Sair (fecha todas as contas)", null, delegate { ExitApp(); });
+            }
+        }
+
+        // só para testes: grava no log o conteúdo dos dois menus (confere que montam sem erro)
+        void DumpMenuForTest()
+        {
+            string log = Environment.GetEnvironmentVariable("POKEIDLEMULTI_LOG");
+            if (string.IsNullOrEmpty(log)) return;
+            var sb = new StringBuilder();
+            foreach (bool t in new[] { false, true })
+            {
+                var m = new ContextMenuStrip();
+                BuildSettingsMenu(m.Items, t);
+                sb.AppendLine(t ? "MENU BANDEJA:" : "MENU CONFIGURAÇÕES:");
+                foreach (ToolStripItem it in m.Items)
+                {
+                    var mi = it as ToolStripMenuItem;
+                    if (mi == null) { sb.AppendLine("  ----"); continue; }
+                    sb.Append("  " + (mi.Checked ? "[x] " : "") + mi.Text);
+                    if (mi.DropDownItems.Count > 0)
+                    {
+                        sb.Append(" >");
+                        foreach (ToolStripItem sub in mi.DropDownItems) sb.Append(" " + (((ToolStripMenuItem)sub).Checked ? "*" : "") + sub.Text);
+                    }
+                    sb.AppendLine();
+                }
+                m.Dispose();
+            }
+            try { File.AppendAllText(log, sb.ToString()); } catch { }
+        }
+
+        static void AddCheck(ToolStripItemCollection items, string text, bool value, string tip, Action<bool> changed)
+        {
+            var it = new ToolStripMenuItem(text) { Checked = value, CheckOnClick = true, ToolTipText = tip };
+            it.CheckedChanged += delegate { changed(it.Checked); };
+            items.Add(it);
+        }
+
+        void SetFps(int v)
+        {
+            Cfg.Fps = v;
+            foreach (var p in Active) p.ApplyFps();
+            SaveSoon();
+            UpdateStatusText();
+        }
+
+        bool scaleBusy;
+        async Task SetRenderScaleAsync(int v)
+        {
+            if (v == Cfg.RenderScale || scaleBusy) return;
+            Cfg.RenderScale = v;
+            SaveSoon();
+            UpdateStatusText();
+            scaleBusy = true;
+            try { foreach (var p in Active) await p.RecreateAsync(); }
+            finally { scaleBusy = false; }
+        }
+
+        void UpdateStatusText()
+        {
+            if (statusLbl == null) return;
+            statusLbl.Text = Cfg.Count + (Cfg.Count == 1 ? " conta" : " contas") + " · " +
+                (Cfg.Fps >= 240 ? "FPS sem limite" : Cfg.Fps + " fps") + " · resolução " + Cfg.RenderScale + "%";
+        }
+
+        void EditHomeUrl()
+        {
+            using (var f = new Form { Text = "Página inicial", FormBorderStyle = FormBorderStyle.FixedDialog, MinimizeBox = false, MaximizeBox = false, StartPosition = FormStartPosition.CenterParent, ClientSize = new Size(420, 90), ShowInTaskbar = false })
+            {
+                var box = new TextBox { Text = Cfg.Url, Location = new Point(10, 14), Width = 400 };
+                var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Location = new Point(250, 52), Width = 75 };
+                var cancel = new Button { Text = "Cancelar", DialogResult = DialogResult.Cancel, Location = new Point(335, 52), Width = 75 };
+                f.Controls.AddRange(new Control[] { box, ok, cancel });
+                f.AcceptButton = ok; f.CancelButton = cancel;
+                if (f.ShowDialog(this) != DialogResult.OK) return;
+                string u = box.Text.Trim();
+                if (u.Length == 0) u = Program.DefaultUrl;
+                if (!u.Contains("://")) u = "https://" + u;
+                Cfg.Url = u;
+                Cfg.Save();
+                if (MessageBox.Show(this, "Abrir " + u + " em todas as contas agora?", "Página inicial", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                    foreach (var p in Active) p.Navigate(u);
+            }
+        }
+
+        // ---------- atualização do app ----------
+        readonly System.Windows.Forms.Timer appUpdateTimer = new System.Windows.Forms.Timer { Interval = 12 * 60 * 60 * 1000 };
+        AppUpdater.Release pendingUpdate;
+        bool appChecking, installing;
+
+        async Task CheckAppUpdateAsync(bool manual)
+        {
+            if (appChecking || installing) return;
+            appChecking = true;
+            try
+            {
+                var r = await AppUpdater.CheckAsync();
+                if (r != null)
+                {
+                    bool isNew = pendingUpdate == null || pendingUpdate.Tag != r.Tag;
+                    pendingUpdate = r;
+                    updateBtn.Text = "⬆ Atualizar para " + r.Tag;
+                    Tips.SetToolTip(updateBtn, "Baixa a versão nova do GitHub e reinicia o app. As contas e os logins são mantidos.");
+                    updateBtn.Visible = true;
+                    if (isNew || manual)
+                    {
+                        Notify("Nova versão: " + r.Tag, "Clique aqui ou no botão \"Atualizar\" para instalar. O app reinicia e as contas são mantidas.", ToolTipIcon.Info);
+                        balloonIsUpdate = true;
+                    }
+                }
+                else if (manual)
+                    Notify("PokeIdle Multi", "Você já está na versão mais recente (v" + Program.Version + ").", ToolTipIcon.Info);
+            }
+            catch (Exception ex)
+            {
+                if (manual) Notify("PokeIdle Multi", "Não foi possível verificar atualizações: " + ex.Message, ToolTipIcon.Warning);
+            }
+            finally { appChecking = false; }
+        }
+
+        async Task InstallUpdateAsync()
+        {
+            var r = pendingUpdate;
+            if (r == null || installing) return;
+            if (inTray) ShowFromTray();
+            if (MessageBox.Show(this, "Instalar o PokeIdle Multi " + r.Tag + " agora?\n\nO app vai fechar e abrir de novo sozinho. As contas, os logins e as configurações são mantidos.",
+                "Atualizar o app", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            installing = true;
+            updateBtn.Enabled = false;
+            updateBtn.Text = "Baixando " + r.Tag + "...";
+            try
+            {
+                await AppUpdater.InstallAsync(r);
+                foreach (var p in Active) await p.CaptureScrollAsync();
+                Cfg.Save();
+                AppUpdater.Restart();
+                ExitApp();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Não foi possível atualizar:\n" + ex.Message + "\n\nNada foi alterado. Você pode baixar a versão nova em github.com/" + AppUpdater.Repo + "/releases.",
+                    "Atualizar o app", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                updateBtn.Text = "⬆ Atualizar para " + r.Tag;
+                updateBtn.Enabled = true;
+            }
+            finally { installing = false; }
         }
 
         public void GoHome(Pane p) { p.Navigate(Cfg.Url); }
@@ -1463,10 +1960,11 @@ namespace PokeIdleMulti
             for (int i = n; i < old; i++) panes[i].CloseAccount();
             LayoutPanes();
             if (env != null)
-                for (int i = old; i < n; i++) await panes[i].ReopenAsync(env);
+                for (int i = old; i < n; i++) await panes[i].ReopenAsync();
             LayoutPanes();
             UpdateMuteAllBtn();
             tray.Text = TrayText();
+            UpdateStatusText();
             trimNow = true;
         }
 
@@ -1491,7 +1989,6 @@ namespace PokeIdleMulti
         }
 
         Button muteAllBtn;
-        ToolStripMenuItem muteAllItem;
 
         // "Desmutar todas" quando todas estão mudas; senão "Mutar todas"
         public void UpdateMuteAllBtn()
@@ -1500,7 +1997,6 @@ namespace PokeIdleMulti
             for (int k = 0; k < Cfg.Count; k++) if (!Cfg.Muted[k]) all = false;
             string t = all ? "Desmutar todas" : "Mutar todas";
             if (muteAllBtn != null) muteAllBtn.Text = t;
-            if (muteAllItem != null) muteAllItem.Text = t;
         }
 
         public void ToggleFocus(int i) { SetFocus(Cfg.Focus == i ? -1 : i); }
@@ -1595,17 +2091,17 @@ namespace PokeIdleMulti
             {
                 string v = await HuntUpdater.CheckAndInstallAsync();
                 if (v != null)
-                    tray.ShowBalloonTip(6000, "Extensão /hunt atualizada", "Versão " + v + " instalada. Ela passa a valer quando as contas recarregarem (\"Recarregar todas\" ou ao reabrir o app).", ToolTipIcon.Info);
+                    Notify("Extensão /hunt atualizada", "Versão " + v + " instalada. Ela passa a valer quando as contas recarregarem (\"Recarregar todas\" ou ao reabrir o app).", ToolTipIcon.Info);
                 else if (manual)
-                    tray.ShowBalloonTip(4000, "Extensão /hunt", "Você já está na versão mais recente (" + HuntUpdater.ReadVersion(HuntDir) + ").", ToolTipIcon.Info);
+                    Notify("Extensão /hunt", "Você já está na versão mais recente (" + HuntUpdater.ReadVersion(HuntDir) + ").", ToolTipIcon.Info);
             }
             catch (InvalidOperationException ex)
             {
-                tray.ShowBalloonTip(8000, "Extensão /hunt: atualização não instalada", ex.Message + ".\nAtualize manualmente se confiar na nova versão.", ToolTipIcon.Warning);
+                Notify("Extensão /hunt: atualização não instalada", ex.Message + ".\nAtualize manualmente se confiar na nova versão.", ToolTipIcon.Warning);
             }
             catch (Exception ex)
             {
-                if (manual) tray.ShowBalloonTip(5000, "Extensão /hunt", "Não foi possível verificar atualizações: " + ex.Message, ToolTipIcon.Warning);
+                if (manual) Notify("Extensão /hunt", "Não foi possível verificar atualizações: " + ex.Message, ToolTipIcon.Warning);
             }
             finally { huntChecking = false; }
         }
