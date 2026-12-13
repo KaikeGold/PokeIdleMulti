@@ -18,7 +18,7 @@ namespace PokeIdleMulti
     static class Program
     {
         public const string DefaultUrl = "https://pokeidle.io/app";
-        public const string Version = "1.3.0";
+        public const string Version = "1.4.0";
         public static int ShowMsg;
 
         [STAThread]
@@ -471,6 +471,14 @@ namespace PokeIdleMulti
         public int RenderScale = 100; // resolução interna das contas, em % (100, 75, 50)
         public int Focus = -1; // -1 = grade
         public int Count = 4;  // quantas contas abrir (1-4; o jogo permite até 4 por usuário)
+        public int Tab = 0;    // 0 = Contas, 1 = Lives
+        public int LiveCount = 2;
+        public string[] Lives = { "", "", "", "" };          // canal/link de cada live
+        public bool[] LiveChat = { false, false, false, false };
+        public int LiveAudio = 0;   // a live que toca som (as outras ficam mudas)
+        public int LiveFocus = -1;
+        public bool LiveKeepPlaying = false; // lives seguem tocando fora da aba (só o som; o vídeo não é desenhado)
+        public System.Collections.Generic.List<string> LiveFavs = new System.Collections.Generic.List<string>();
         public bool PauseHidden = true; // contas não exibidas (bandeja / atrás do foco) param de desenhar
         public bool FreezeInTray = false; // congela todas as contas enquanto o app está na bandeja
         public bool MinimalRam { get { return true; } } // sempre manda a memória ociosa para o SSD (pagefile)
@@ -507,6 +515,12 @@ namespace PokeIdleMulti
                     if (k == "url") c.Url = v;
                     else if (k == "focus") int.TryParse(v, out c.Focus);
                     else if (k == "count") { int n; if (int.TryParse(v, out n)) c.Count = Math.Max(1, Math.Min(4, n)); }
+                    else if (k == "tab") c.Tab = v == "1" ? 1 : 0;
+                    else if (k == "livecount") { int n; if (int.TryParse(v, out n)) c.LiveCount = Math.Max(1, Math.Min(4, n)); }
+                    else if (k == "liveaudio") int.TryParse(v, out c.LiveAudio);
+                    else if (k == "livefocus") int.TryParse(v, out c.LiveFocus);
+                    else if (k == "livekeep") c.LiveKeepPlaying = v == "1";
+                    else if (k == "livefavs") { foreach (var f in v.Split('|')) if (f.Trim().Length > 0 && !c.LiveFavs.Contains(f.Trim())) c.LiveFavs.Add(f.Trim()); }
                     else if (k == "pausehidden") c.PauseHidden = v != "0";
                     else if (k == "reducemotion") c.ReduceMotion = v != "0";
                     else if (k == "freezetray") c.FreezeInTray = v == "1";
@@ -524,9 +538,13 @@ namespace PokeIdleMulti
                         else if (kind == "volume") { int vol; if (int.TryParse(v, out vol)) c.Volume[i] = Math.Max(0, Math.Min(100, vol)); }
                         else if (kind == "page") c.Pages[i] = v;
                         else if (kind == "scroll") c.Scrolls[i] = v;
+                        else if (kind == "live") c.Lives[i] = v;
+                        else if (kind == "livechat") c.LiveChat[i] = v == "1";
                     }
                 }
                 if (c.Focus < -1 || c.Focus >= c.Count) c.Focus = -1;
+                if (c.LiveFocus < -1 || c.LiveFocus >= c.LiveCount) c.LiveFocus = -1;
+                if (c.LiveAudio < -1 || c.LiveAudio > 3) c.LiveAudio = 0;
                 // versão anterior abria a landing page; o jogo fica em /app
                 if (c.Url.TrimEnd('/') == "https://pokeidle.io" || c.Url.Length == 0) c.Url = Program.DefaultUrl;
             }
@@ -543,6 +561,12 @@ namespace PokeIdleMulti
                 sb.AppendLine("url=" + Url);
                 sb.AppendLine("focus=" + Focus);
                 sb.AppendLine("count=" + Count);
+                sb.AppendLine("tab=" + Tab);
+                sb.AppendLine("livecount=" + LiveCount);
+                sb.AppendLine("liveaudio=" + LiveAudio);
+                sb.AppendLine("livefocus=" + LiveFocus);
+                sb.AppendLine("livekeep=" + (LiveKeepPlaying ? "1" : "0"));
+                sb.AppendLine("livefavs=" + string.Join("|", LiveFavs.ToArray()));
                 sb.AppendLine("pausehidden=" + (PauseHidden ? "1" : "0"));
                 sb.AppendLine("fps=" + Fps);
                 sb.AppendLine("reducemotion=" + (ReduceMotion ? "1" : "0"));
@@ -558,6 +582,8 @@ namespace PokeIdleMulti
                     sb.AppendLine("volume" + i + "=" + Volume[i]);
                     sb.AppendLine("page" + i + "=" + Pages[i]);
                     sb.AppendLine("scroll" + i + "=" + Scrolls[i]);
+                    sb.AppendLine("live" + i + "=" + Lives[i]);
+                    sb.AppendLine("livechat" + i + "=" + (LiveChat[i] ? "1" : "0"));
                 }
                 string tmp = FilePath + ".tmp";
                 File.WriteAllText(tmp, sb.ToString(), Encoding.UTF8);
@@ -1438,12 +1464,337 @@ namespace PokeIdleMulti
         }
     }
 
+    // ---------- lives (Twitch, YouTube, Kick) ----------
+    // O player oficial de cada site roda num iframe dentro de uma página local (servida pelo
+    // próprio WebView2 num endereço https://lives.pokeidlemulti.example/), que é o que a Twitch
+    // exige ("parent") para permitir o player embutido.
+    static class LiveSources
+    {
+        public const string Host = "lives.pokeidlemulti.example";
+
+        public class Source { public string P, C, Label; }
+
+        static readonly System.Text.RegularExpressions.Regex NameRx = new System.Text.RegularExpressions.Regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,60}$");
+
+        // Entende "canal" (Twitch), "@canal" (YouTube) e links de twitch.tv, kick.com e youtube.com/youtu.be.
+        public static async Task<Source> ResolveAsync(string input)
+        {
+            string t = (input ?? "").Trim();
+            if (t.Length == 0) return null;
+            if (t.StartsWith("@")) return await YouTubeAsync(t);
+            if (t.StartsWith("kick:", StringComparison.OrdinalIgnoreCase)) return Named("kick", t.Substring(5).Trim(), "Kick");
+            if (t.StartsWith("yt:", StringComparison.OrdinalIgnoreCase)) return await YouTubeAsync(t.Substring(3).Trim());
+            if (!t.Contains(".") && !t.Contains("/")) return Named("twitch", t, "Twitch");
+            if (!t.Contains("://")) t = "https://" + t;
+            Uri u;
+            if (!Uri.TryCreate(t, UriKind.Absolute, out u)) return null;
+            string host = u.Host.ToLowerInvariant();
+            var seg = u.AbsolutePath.Trim('/').Split('/');
+            if (host.EndsWith("twitch.tv")) return seg.Length > 0 && seg[0] != "videos" ? Named("twitch", seg[0], "Twitch") : null;
+            if (host.EndsWith("kick.com")) return seg.Length > 0 ? Named("kick", seg[0], "Kick") : null;
+            if (host == "youtu.be") return Video(seg[0]);
+            if (host.EndsWith("youtube.com"))
+            {
+                var qv = System.Text.RegularExpressions.Regex.Match(u.Query, "[?&]v=([A-Za-z0-9_-]{11})");
+                if (seg[0] == "watch" && qv.Success) return Video(qv.Groups[1].Value);
+                if ((seg[0] == "live" || seg[0] == "embed" || seg[0] == "shorts") && seg.Length > 1) return Video(seg[1]);
+                if (seg[0].StartsWith("@")) return await YouTubeAsync(seg[0]);
+                if ((seg[0] == "channel" || seg[0] == "c" || seg[0] == "user") && seg.Length > 1) return await YouTubeAsync(seg[0] + "/" + seg[1]);
+            }
+            return null;
+        }
+
+        static Source Named(string p, string name, string label)
+        {
+            return NameRx.IsMatch(name) ? new Source { P = p, C = name, Label = label + ": " + name } : null;
+        }
+
+        static Source Video(string id)
+        {
+            return System.Text.RegularExpressions.Regex.IsMatch(id ?? "", "^[A-Za-z0-9_-]{11}$") ? new Source { P = "ytv", C = id, Label = "YouTube" } : null;
+        }
+
+        // "@canal" ou "channel/UC...": abre a página /live do canal e pega o vídeo ao vivo de agora.
+        static async Task<Source> YouTubeAsync(string path)
+        {
+            if (!path.StartsWith("@") && !path.Contains("/")) path = "@" + path;
+            if (!System.Text.RegularExpressions.Regex.IsMatch(path, "^(@[A-Za-z0-9_.-]{1,100}|(channel|c|user)/[A-Za-z0-9_.-]{1,100})$")) return null;
+            System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
+            string html;
+            using (var wc = new System.Net.WebClient())
+            {
+                wc.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36");
+                wc.Headers.Add("Accept-Language", "pt-BR,pt;q=0.9");
+                wc.Encoding = Encoding.UTF8;
+                html = await wc.DownloadStringTaskAsync("https://www.youtube.com/" + path + "/live");
+            }
+            var m = System.Text.RegularExpressions.Regex.Match(html, "<link rel=\"canonical\" href=\"https://www\\.youtube\\.com/watch\\?v=([A-Za-z0-9_-]{11})\"");
+            if (m.Success) return new Source { P = "ytv", C = m.Groups[1].Value, Label = "YouTube: " + path };
+            m = System.Text.RegularExpressions.Regex.Match(html, "\"(?:externalId|channelId)\":\"(UC[A-Za-z0-9_-]{22})\"");
+            if (m.Success) return new Source { P = "ytc", C = m.Groups[1].Value, Label = "YouTube: " + path + " (fora do ar?)" };
+            return null;
+        }
+
+        public static string Url(Source s, bool chat)
+        {
+            return "https://" + Host + "/player.html?p=" + s.P + "&c=" + Uri.EscapeDataString(s.C) + (chat ? "&chat=1" : "");
+        }
+
+        public static string Folder { get { return Path.Combine(Config.AppDir, "lives"); } }
+
+        // Página local que monta o player (e o chat, se pedido) de cada plataforma.
+        public static void WritePlayer()
+        {
+            const string html = @"<!doctype html><html><head><meta charset=""utf-8""><title>live</title><style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;font:14px 'Segoe UI',sans-serif;color:#9a9aa5}
+#w{display:flex;height:100%}#v{flex:1;border:0;min-width:0}#c{width:300px;border:0;display:none;background:#18181b}
+#m{position:absolute;left:0;top:0;right:0;bottom:0;display:none;align-items:center;justify-content:center;text-align:center;padding:24px}
+</style></head><body><div id=""w""><iframe id=""v"" allow=""autoplay; fullscreen; encrypted-media; picture-in-picture"" allowfullscreen></iframe><iframe id=""c""></iframe></div><div id=""m""></div>
+<script>
+var q=new URLSearchParams(location.search),p=q.get('p'),c=q.get('c')||'',chat=q.get('chat')=='1',h=location.hostname,e=encodeURIComponent(c),src='',cs='';
+if(p=='twitch'){src='https://player.twitch.tv/?channel='+e+'&parent='+h+'&autoplay=true&muted=false';cs='https://www.twitch.tv/embed/'+e+'/chat?parent='+h+'&darkpopout';}
+else if(p=='kick'){src='https://player.kick.com/'+e+'?autoplay=true&muted=false';cs='https://kick.com/popout/'+e+'/chat';}
+else if(p=='ytv'){src='https://www.youtube.com/embed/'+e+'?autoplay=1&playsinline=1';cs='https://www.youtube.com/live_chat?v='+e+'&embed_domain='+h+'&dark_theme=1';}
+else if(p=='ytc'){src='https://www.youtube.com/embed/live_stream?channel='+e+'&autoplay=1';}
+if(src){document.getElementById('v').src=src;if(chat&&cs){var x=document.getElementById('c');x.src=cs;x.style.display='block';}}
+else{var m=document.getElementById('m');m.style.display='flex';m.textContent='Canal não reconhecido.';}
+</script></body></html>";
+            try
+            {
+                Directory.CreateDirectory(Folder);
+                string f = Path.Combine(Folder, "player.html");
+                if (!File.Exists(f) || File.ReadAllText(f) != html) File.WriteAllText(f, html, new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        // Roda em todos os frames da live: a Twitch guarda a qualidade escolhida no localStorage;
+        // se o usuário ainda não escolheu nenhuma, começa em 480p (leve). Dá para trocar no player.
+        public const string QualityJs =
+            "try{if(location.hostname=='player.twitch.tv'&&!localStorage.getItem('video-quality'))" +
+            "localStorage.setItem('video-quality',JSON.stringify({default:'480p30'}));}catch(e){}";
+    }
+
+    class LivePane : Panel
+    {
+        public readonly int Index;
+        readonly MainForm owner;
+        readonly Panel view;
+        readonly ComboBox chanBox;
+        readonly Button favBtn, audioBtn, chatBtn;
+        readonly Label infoLbl, msgLbl;
+        WebView2 web;
+        bool loading;
+        string loadedKey; // o que está aberto agora (canal + chat), para não recarregar à toa
+
+        static readonly Color HeaderBg = Color.FromArgb(32, 34, 40);
+        static readonly Color Fg = Color.FromArgb(220, 220, 225);
+
+        public bool Loaded { get { return web != null; } }
+
+        public LivePane(MainForm owner, int index)
+        {
+            this.owner = owner;
+            Index = index;
+            Padding = new Padding(1);
+            BackColor = Color.FromArgb(50, 52, 60);
+            var header = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 28, BackColor = HeaderBg, WrapContents = false, Padding = new Padding(2, 2, 2, 0) };
+            chanBox = new ComboBox
+            {
+                Width = 170, DropDownStyle = ComboBoxStyle.DropDown, FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(45, 47, 55), ForeColor = Fg, Margin = new Padding(2, 1, 4, 0),
+                Text = owner.Cfg.Lives[index]
+            };
+            owner.Tips.SetToolTip(chanBox, "Canal da Twitch (ex.: nomedocanal), @canal do YouTube, kick:canal,\nou cole o link da live. Enter para abrir. A lista mostra os favoritos.");
+            chanBox.DropDown += delegate { FillFavs(); };
+            chanBox.KeyDown += delegate(object o, KeyEventArgs e) { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Open(chanBox.Text); } };
+            chanBox.SelectionChangeCommitted += delegate { BeginInvoke((Action)delegate { Open(chanBox.Text); }); };
+            header.Controls.Add(chanBox);
+            header.Controls.Add(Btn("▶", "Abrir esta live", delegate { Open(chanBox.Text); }));
+            favBtn = Btn("☆", "Adicionar/remover dos favoritos", delegate { ToggleFav(); });
+            header.Controls.Add(favBtn);
+            audioBtn = Btn("", "Tocar o som desta live (as outras ficam mudas)", delegate { owner.SetLiveAudio(owner.Cfg.LiveAudio == Index ? -1 : Index); });
+            header.Controls.Add(audioBtn);
+            chatBtn = Btn("💬", "Mostrar/esconder o chat ao lado do vídeo", delegate
+            {
+                owner.Cfg.LiveChat[Index] = !owner.Cfg.LiveChat[Index];
+                owner.SaveSoon();
+                UpdateButtons();
+                var ig = LoadAsync();
+            });
+            header.Controls.Add(chatBtn);
+            header.Controls.Add(Btn("⟳", "Recarregar esta live", delegate { if (web != null && web.CoreWebView2 != null) web.CoreWebView2.Reload(); else { var ig = LoadAsync(); } }));
+            header.Controls.Add(Btn("⛶", "Focar esta live / voltar à grade (Ctrl+" + (index + 1) + ")", delegate { owner.ToggleLiveFocus(Index); }));
+            infoLbl = new Label { AutoSize = true, ForeColor = Color.FromArgb(150, 150, 160), Margin = new Padding(6, 5, 0, 0) };
+            header.Controls.Add(infoLbl);
+
+            view = new Panel { Dock = DockStyle.Fill, BackColor = Color.Black };
+            msgLbl = new Label
+            {
+                Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, ForeColor = Color.FromArgb(150, 150, 160),
+                BackColor = Color.FromArgb(18, 19, 23), Font = new Font("Segoe UI", 10f)
+            };
+            view.Controls.Add(msgLbl);
+            Controls.Add(view);
+            Controls.Add(header);
+            ShowMsg("Digite um canal acima e tecle Enter.\nTwitch: nomedocanal · YouTube: @canal · Kick: kick:canal · ou cole o link.");
+            UpdateButtons();
+        }
+
+        Button Btn(string text, string tip, EventHandler click)
+        {
+            var b = new Button
+            {
+                Text = text, Width = 26, Height = 22, FlatStyle = FlatStyle.Flat, ForeColor = Fg,
+                BackColor = Color.FromArgb(45, 47, 55), Margin = new Padding(1, 1, 1, 0), Font = new Font("Segoe UI Symbol", 8.5f), TabStop = false
+            };
+            b.FlatAppearance.BorderSize = 0;
+            b.Click += click;
+            owner.Tips.SetToolTip(b, tip);
+            return b;
+        }
+
+        void ShowMsg(string t) { msgLbl.Text = t; msgLbl.Visible = true; msgLbl.BringToFront(); }
+
+        void FillFavs()
+        {
+            chanBox.Items.Clear();
+            foreach (var f in owner.Cfg.LiveFavs) chanBox.Items.Add(f);
+        }
+
+        public void UpdateButtons()
+        {
+            string ch = owner.Cfg.Lives[Index].Trim();
+            bool fav = ch.Length > 0 && owner.Cfg.LiveFavs.Contains(ch);
+            favBtn.Text = fav ? "★" : "☆";
+            favBtn.ForeColor = fav ? Color.Gold : Fg;
+            bool audio = owner.Cfg.LiveAudio == Index;
+            audioBtn.Text = audio ? "🔊" : "🔇";
+            audioBtn.BackColor = audio ? Color.FromArgb(40, 90, 60) : Color.FromArgb(45, 47, 55);
+            chatBtn.BackColor = owner.Cfg.LiveChat[Index] ? Color.FromArgb(60, 60, 110) : Color.FromArgb(45, 47, 55);
+        }
+
+        void ToggleFav()
+        {
+            string ch = chanBox.Text.Trim();
+            if (ch.Length == 0) return;
+            if (owner.Cfg.LiveFavs.Contains(ch)) owner.Cfg.LiveFavs.Remove(ch); else owner.Cfg.LiveFavs.Add(ch);
+            owner.SaveSoon();
+            UpdateButtons();
+        }
+
+        void Open(string text)
+        {
+            owner.Cfg.Lives[Index] = (text ?? "").Trim();
+            owner.SaveSoon();
+            UpdateButtons();
+            var ig = LoadAsync();
+        }
+
+        public void ApplyAudio()
+        {
+            UpdateButtons();
+            if (web != null && web.CoreWebView2 != null) web.CoreWebView2.IsMuted = owner.Cfg.LiveAudio != Index;
+        }
+
+        // Fecha o navegador desta live (libera RAM/CPU/rede). Reabre quando for exibida de novo.
+        public void Unload()
+        {
+            loadedKey = null;
+            if (web == null) return;
+            var w = web;
+            web = null;
+            view.Controls.Remove(w);
+            try { w.Dispose(); } catch { }
+            ShowMsg("");
+        }
+
+        public async Task LoadAsync()
+        {
+            string ch = owner.Cfg.Lives[Index].Trim();
+            string key = ch + "|" + owner.Cfg.LiveChat[Index];
+            if (loading || (web != null && loadedKey == key)) return;
+            loading = true;
+            try
+            {
+                if (ch.Length == 0)
+                {
+                    Unload();
+                    infoLbl.Text = "";
+                    ShowMsg("Digite um canal acima e tecle Enter.\nTwitch: nomedocanal · YouTube: @canal · Kick: kick:canal · ou cole o link.");
+                    return;
+                }
+                ShowMsg("Abrindo " + ch + "...");
+                LiveSources.Source src;
+                try { src = await LiveSources.ResolveAsync(ch); }
+                catch (Exception ex) { src = null; Log("erro ao resolver: " + ex.Message); }
+                if (src == null)
+                {
+                    Unload();
+                    infoLbl.Text = "";
+                    ShowMsg("Não reconheci \"" + ch + "\".\nUse o nome do canal da Twitch, @canal do YouTube, kick:canal ou o link da live.");
+                    return;
+                }
+                infoLbl.Text = src.Label;
+                if (web == null)
+                {
+                    var w = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.Black };
+                    view.Controls.Add(w);
+                    var env = await owner.GetEnvAsync();
+                    var opts = env.CreateCoreWebView2ControllerOptions();
+                    opts.ProfileName = "lives"; // perfil próprio: não mistura com os logins das contas
+                    await w.EnsureCoreWebView2Async(env, opts);
+                    var core = w.CoreWebView2;
+                    core.Settings.IsStatusBarEnabled = false;
+                    core.Settings.IsGeneralAutofillEnabled = false;
+                    core.Settings.IsPasswordAutosaveEnabled = false;
+                    core.SetVirtualHostNameToFolderMapping(LiveSources.Host, LiveSources.Folder, CoreWebView2HostResourceAccessKind.Allow);
+                    await core.AddScriptToExecuteOnDocumentCreatedAsync(LiveSources.QualityJs);
+                    // links ("ver na Twitch" etc.) abrem no navegador padrão
+                    core.NewWindowRequested += delegate(object o, CoreWebView2NewWindowRequestedEventArgs e)
+                    {
+                        e.Handled = true;
+                        if (e.Uri.StartsWith("https://") || e.Uri.StartsWith("http://"))
+                            try { System.Diagnostics.Process.Start(e.Uri); } catch { }
+                    };
+                    core.ProcessFailed += delegate(object o, CoreWebView2ProcessFailedEventArgs e)
+                    {
+                        if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited || e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+                            BeginInvoke((Action)delegate { try { core.Reload(); } catch { } });
+                    };
+                    web = w;
+                }
+                web.CoreWebView2.IsMuted = owner.Cfg.LiveAudio != Index;
+                web.CoreWebView2.Navigate(LiveSources.Url(src, owner.Cfg.LiveChat[Index]));
+                loadedKey = key;
+                msgLbl.Visible = false;
+                web.BringToFront();
+            }
+            catch (Exception ex)
+            {
+                Log("erro ao abrir live: " + ex.Message);
+                Unload();
+                ShowMsg("Não foi possível abrir a live:\n" + ex.Message);
+            }
+            finally { loading = false; }
+        }
+
+        void Log(string msg)
+        {
+            string f = Environment.GetEnvironmentVariable("POKEIDLEMULTI_LOG");
+            if (string.IsNullOrEmpty(f)) return;
+            try { File.AppendAllText(f, DateTime.Now.ToString("HH:mm:ss") + " live" + (Index + 1) + ": " + msg + Environment.NewLine); } catch { }
+        }
+    }
+
     class MainForm : Form
     {
         public readonly Config Cfg = Config.Load();
         public readonly ToolTip Tips = new ToolTip();
         readonly Pane[] panes = new Pane[4];
-        readonly Panel stage;
+        readonly LivePane[] lives = new LivePane[4];
+        readonly Panel stage, liveStage;
+        readonly Button tabAccounts, tabLives, reloadAllBtn, allViewBtn;
         readonly ContextMenuStrip settingsMenu;
         readonly Button gridBtn, updateBtn;
         readonly Label statusLbl;
@@ -1475,18 +1826,26 @@ namespace PokeIdleMulti
 
             // Barra de cima compacta: só as ações do dia a dia; o resto fica em ⚙ Configurações.
             var top = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Color.FromArgb(28, 30, 36), WrapContents = true, Padding = new Padding(4, 4, 4, 4) };
+            tabAccounts = TopBtn("🎮 Contas", delegate { ShowTab(0); });
+            tabLives = TopBtn("📺 Lives", delegate { ShowTab(1); });
+            Tips.SetToolTip(tabAccounts, "Suas contas do jogo (Ctrl+Tab alterna)");
+            Tips.SetToolTip(tabLives, "Assistir lives da Twitch, YouTube e Kick (Ctrl+Tab alterna)");
+            top.Controls.Add(tabAccounts);
+            top.Controls.Add(tabLives);
+            top.Controls.Add(new Label { Width = 1, Height = 22, BackColor = Color.FromArgb(70, 72, 80), Margin = new Padding(6, 1, 2, 0) });
             var settingsBtn = TopBtn("⚙ Configurações", null);
             settingsMenu = new ContextMenuStrip();
             settingsMenu.Opening += delegate { BuildSettingsMenu(settingsMenu.Items, false); };
             settingsBtn.Click += delegate { settingsMenu.Show(settingsBtn, new Point(0, settingsBtn.Height)); };
             top.Controls.Add(settingsBtn);
-            top.Controls.Add(TopBtn("⟳ Recarregar todas", delegate { ReloadAll(); }));
+            reloadAllBtn = TopBtn("⟳ Recarregar todas", delegate { ReloadAll(); });
+            top.Controls.Add(reloadAllBtn);
             muteAllBtn = TopBtn("Mutar todas", delegate { ToggleMuteAll(); });
             top.Controls.Add(muteAllBtn);
-            gridBtn = TopBtn("▦ Grade", delegate { SetFocus(-1); });
-            Tips.SetToolTip(gridBtn, "Volta para a grade com todas as contas (Ctrl+0). Ctrl+1..4 foca uma conta.");
+            gridBtn = TopBtn("▦ Grade", delegate { if (Cfg.Tab == 1) SetLiveFocus(-1); else SetFocus(-1); });
+            Tips.SetToolTip(gridBtn, "Volta para a grade (Ctrl+0). Ctrl+1..4 foca uma conta ou live.");
             top.Controls.Add(gridBtn);
-            var allViewBtn = TopBtn("👁 Todas", delegate
+            allViewBtn = TopBtn("👁 Todas", delegate
             {
                 bool anyOn = false;
                 for (int k = 0; k < Cfg.Count; k++) if (!Cfg.ViewOff[k]) anyOn = true;
@@ -1511,6 +1870,15 @@ namespace PokeIdleMulti
             }
             stage.Resize += delegate { LayoutPanes(); };
             Controls.Add(stage);
+            LiveSources.WritePlayer();
+            liveStage = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(50, 52, 60), Visible = false };
+            for (int i = 0; i < 4; i++)
+            {
+                lives[i] = new LivePane(this, i);
+                liveStage.Controls.Add(lives[i]);
+            }
+            liveStage.Resize += delegate { LayoutLives(); };
+            Controls.Add(liveStage);
             Controls.Add(top);
 
             // Bandeja do sistema: o mesmo menu de configurações, montado na hora de abrir
@@ -1552,6 +1920,7 @@ namespace PokeIdleMulti
                 DumpMenuForTest();
                 await InitWebViews();
             };
+            ApplyTabUi();
             LayoutPanes();
         }
 
@@ -1589,6 +1958,7 @@ namespace PokeIdleMulti
             envOpts.AdditionalBrowserArguments =
                 (Cfg.PauseHidden ? "" : "--disable-background-timer-throttling ") +
                 "--disable-backgrounding-occluded-windows " +
+                "--autoplay-policy=no-user-gesture-required " + // lives começam a tocar sozinhas
                 // NÃO desligar o isolamento por site (--disable-site-isolation-trials / site-per-process):
                 // com o captcha da Cloudflare no mesmo processo da página, a verificação falha.
                 // caches/texturas menores e V8 priorizando memória (testado: -14% RAM, mesma CPU)
@@ -1656,6 +2026,8 @@ namespace PokeIdleMulti
                 await GetEnvAsync();
                 foreach (var p in Active) await p.InitAsync();
                 LayoutPanes();
+                LayoutLives();
+                UpdateLivesActive();
                 scrollTimer.Start();
                 lastTrim = DateTime.Now.AddSeconds(-90); // 1ª limpeza ~30 s depois de carregar as contas
                 // atualizações: extensão /hunt a cada 6 h e o app a cada 12 h (a 1ª ~20 s depois de abrir)
@@ -1740,6 +2112,13 @@ namespace PokeIdleMulti
             }
             count.ToolTipText = "Quantas contas abrir (máximo 4 por usuário). As desativadas fecham, mas o login delas fica salvo.";
             items.Add(count);
+            var lcount = new ToolStripMenuItem("Lives abertas");
+            for (int n = 1; n <= 4; n++)
+            {
+                int v = n;
+                lcount.DropDownItems.Add(new ToolStripMenuItem(n.ToString(), null, delegate { SetLiveCount(v); }) { Checked = Cfg.LiveCount == n });
+            }
+            items.Add(lcount);
 
             var fps = new ToolStripMenuItem("Limite de FPS");
             foreach (var f in new[] { 10, 15, 20, 30, 60, 240 })
@@ -1769,6 +2148,9 @@ namespace PokeIdleMulti
             AddCheck(items, "Congelar contas na bandeja (CPU ~0)", Cfg.FreezeInTray,
                 "Na bandeja as páginas ficam totalmente pausadas. Use só se o jogo calcula o progresso no servidor.",
                 delegate(bool on) { Cfg.FreezeInTray = on; SaveSoon(); foreach (var p in Active) { var ig = p.UpdateFreezeAsync(); } });
+            AddCheck(items, "Lives continuam tocando fora da aba", Cfg.LiveKeepPlaying,
+                "Ligado: o som das lives continua na aba Contas e na bandeja (o vídeo não é desenhado).\nDesligado: as lives fecham fora da aba e não gastam nada.",
+                delegate(bool on) { Cfg.LiveKeepPlaying = on; SaveSoon(); UpdateLivesActive(); });
             AddCheck(items, "Iniciar com o Windows (na bandeja)", Autostart.IsEnabled(), null,
                 delegate(bool on) { Autostart.Set(on); });
             items.Add(new ToolStripSeparator());
@@ -1845,6 +2227,12 @@ namespace PokeIdleMulti
         void UpdateStatusText()
         {
             if (statusLbl == null) return;
+            if (Cfg.Tab == 1)
+            {
+                statusLbl.Text = Cfg.LiveCount + (Cfg.LiveCount == 1 ? " live" : " lives") + " · som: " +
+                    (Cfg.LiveAudio >= 0 && Cfg.LiveAudio < Cfg.LiveCount ? "live " + (Cfg.LiveAudio + 1) : "nenhuma");
+                return;
+            }
             statusLbl.Text = Cfg.Count + (Cfg.Count == 1 ? " conta" : " contas") + " · " +
                 (Cfg.Fps >= 240 ? "FPS sem limite" : Cfg.Fps + " fps") + " · resolução " + Cfg.RenderScale + "%";
         }
@@ -2011,45 +2399,118 @@ namespace PokeIdleMulti
         // Grade (colunas x linhas escolhidas para as contas ficarem o maior possível em 16:9),
         // ou modo foco: a conta escolhida cobre a área toda e as outras ficam por baixo
         // (com "Pausar desenho das ocultas" elas param de desenhar, mas o jogo segue aberto).
-        void LayoutPanes()
+        // Coloca n painéis na área W x H: colunas/linhas escolhidas para o 16:9 ficar o maior possível,
+        // última linha incompleta centralizada. focus >= 0: esse ocupa tudo e fica por cima.
+        static void Grid(Control[] items, int n, int W, int H, int focus)
         {
-            int W = stage.ClientSize.Width, H = stage.ClientSize.Height;
-            if (W <= 0 || H <= 0) return;
-            int n = Cfg.Count;
             int cols = 1; double best = -1;
             for (int c = 1; c <= n; c++)
             {
                 int r = (n + c - 1) / c;
-                double s = Math.Min(W / (double)c / 16.0, (H / (double)r - 28) / 9.0); // 28 = cabeçalho da conta
-                if (s > best + 0.01) { best = s; cols = c; }
+                double sc = Math.Min(W / (double)c / 16.0, (H / (double)r - 28) / 9.0); // 28 = cabeçalho
+                if (sc > best + 0.01) { best = sc; cols = c; }
             }
             int rows = (n + cols - 1) / cols;
-            for (int k = 0; k < 4; k++)
+            for (int k = 0; k < items.Length; k++)
             {
-                if (k >= n) { panes[k].Visible = false; continue; }
+                if (k >= n) { items[k].Visible = false; continue; }
                 int c = k % cols, r = k / cols;
                 int inRow = Math.Min(cols, n - r * cols);
-                // última linha incompleta fica centralizada
                 double cw = W / (double)cols, ch = H / (double)rows;
                 double x0 = (cols - inRow) * cw / 2;
                 int x = (int)Math.Round(x0 + c * cw), y = (int)Math.Round(r * ch);
                 int x2 = (int)Math.Round(x0 + (c + 1) * cw), y2 = (int)Math.Round((r + 1) * ch);
-                panes[k].Bounds = new Rectangle(x, y, x2 - x, y2 - y);
-                if (!panes[k].Visible) panes[k].Visible = true;
+                items[k].Bounds = new Rectangle(x, y, x2 - x, y2 - y);
+                if (!items[k].Visible) items[k].Visible = true;
             }
-            int f = Cfg.Focus;
-            if (f >= 0 && f < n)
+            if (focus >= 0 && focus < n)
             {
-                panes[f].Bounds = new Rectangle(0, 0, W, H);
-                panes[f].BringToFront();
+                items[focus].Bounds = new Rectangle(0, 0, W, H);
+                items[focus].BringToFront();
             }
+        }
+
+        void LayoutPanes()
+        {
+            int W = stage.ClientSize.Width, H = stage.ClientSize.Height;
+            if (W > 0 && H > 0) Grid(panes, Cfg.Count, W, H, Cfg.Focus);
             UpdateHidden();
+        }
+
+        void LayoutLives()
+        {
+            int W = liveStage.ClientSize.Width, H = liveStage.ClientSize.Height;
+            if (W > 0 && H > 0) Grid(lives, Cfg.LiveCount, W, H, Cfg.LiveFocus);
+        }
+
+        // ---------- abas ----------
+        void ShowTab(int t)
+        {
+            if (Cfg.Tab == t) return;
+            Cfg.Tab = t;
+            SaveSoon();
+            ApplyTabUi();
+            LayoutPanes();
+            LayoutLives();
+        }
+
+        void ApplyTabUi()
+        {
+            bool lv = Cfg.Tab == 1;
+            stage.Visible = !lv;
+            liveStage.Visible = lv;
+            tabAccounts.BackColor = lv ? Color.FromArgb(55, 58, 68) : Color.FromArgb(70, 100, 170);
+            tabLives.BackColor = lv ? Color.FromArgb(70, 100, 170) : Color.FromArgb(55, 58, 68);
+            reloadAllBtn.Visible = muteAllBtn.Visible = allViewBtn.Visible = !lv;
+            UpdateStatusText();
+        }
+
+        // Lives só ficam abertas na aba Lives (fora dela são fechadas: zero CPU/rede),
+        // a não ser que "Lives continuam tocando fora da aba" esteja ligado.
+        void UpdateLivesActive()
+        {
+            if (lives[3] == null || env == null) return; // ainda montando a janela / navegador não iniciado
+            bool shown = Cfg.Tab == 1 && !inTray;
+            for (int k = 0; k < 4; k++)
+            {
+                if (k >= Cfg.LiveCount) lives[k].Unload();
+                else if (shown || (Cfg.LiveKeepPlaying && lives[k].Loaded)) { var ig = lives[k].LoadAsync(); }
+                else lives[k].Unload();
+            }
+        }
+
+        public void SetLiveAudio(int i)
+        {
+            Cfg.LiveAudio = i;
+            SaveSoon();
+            foreach (var l in lives) l.ApplyAudio();
+            UpdateStatusText();
+        }
+
+        public void ToggleLiveFocus(int i) { SetLiveFocus(Cfg.LiveFocus == i ? -1 : i); }
+
+        void SetLiveFocus(int i)
+        {
+            Cfg.LiveFocus = i;
+            SaveSoon();
+            LayoutLives();
+        }
+
+        void SetLiveCount(int n)
+        {
+            Cfg.LiveCount = Math.Max(1, Math.Min(4, n));
+            if (Cfg.LiveFocus >= Cfg.LiveCount) Cfg.LiveFocus = -1;
+            SaveSoon();
+            LayoutLives();
+            UpdateLivesActive();
+            UpdateStatusText();
         }
 
         void UpdateHidden()
         {
             int f = Cfg.Focus;
-            for (int k = 0; k < Cfg.Count; k++) panes[k].SetHiddenState(inTray || (f >= 0 && f != k));
+            for (int k = 0; k < Cfg.Count; k++) panes[k].SetHiddenState(inTray || Cfg.Tab == 1 || (f >= 0 && f != k));
+            UpdateLivesActive();
         }
 
         public bool HandleHotkey(Keys keyData)
@@ -2057,10 +2518,12 @@ namespace PokeIdleMulti
             if (keyData >= (Keys.Control | Keys.D1) && keyData <= (Keys.Control | Keys.D4))
             {
                 int i = (int)(keyData & Keys.KeyCode) - (int)Keys.D1;
-                if (i < Cfg.Count) ToggleFocus(i);
+                if (Cfg.Tab == 1) { if (i < Cfg.LiveCount) ToggleLiveFocus(i); }
+                else if (i < Cfg.Count) ToggleFocus(i);
                 return true;
             }
-            if (keyData == (Keys.Control | Keys.D0)) { SetFocus(-1); return true; }
+            if (keyData == (Keys.Control | Keys.D0)) { if (Cfg.Tab == 1) SetLiveFocus(-1); else SetFocus(-1); return true; }
+            if (keyData == (Keys.Control | Keys.Tab)) { ShowTab(Cfg.Tab == 1 ? 0 : 1); return true; }
             if (keyData == (Keys.Control | Keys.M)) { ToggleMuteAll(); return true; }
             return false;
         }

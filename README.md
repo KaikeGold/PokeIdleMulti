@@ -5,6 +5,7 @@ App leve para Windows que roda até 4 contas do [PokeIdle](https://pokeidle.io/a
 ## Recursos
 
 - De 1 a 4 contas (o máximo por usuário), em grade ou com uma em foco (Ctrl+1..4, Ctrl+0 volta à grade)
+- Aba **Lives**: assista até 4 lives da Twitch, YouTube ou Kick lado a lado (canal, @canal, kick:canal ou link), com favoritos, chat opcional e som só na live escolhida. Fora da aba as lives fecham e não gastam nada (ou seguem tocando só o som, se preferir)
 - Barra compacta; as opções ficam em ⚙ Configurações (e no menu da bandeja)
 - Recuperação automática: se a página de uma conta ou o navegador interno cair, ela é reaberta sozinha
 - Aviso na bandeja quando uma conta volta para a tela de login
