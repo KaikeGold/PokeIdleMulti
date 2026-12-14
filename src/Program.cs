@@ -1028,12 +1028,31 @@ namespace PokeIdleMulti
             await core.AddScriptToExecuteOnDocumentCreatedAsync(VolumeJs);
             core.DOMContentLoaded += delegate { ApplyFps(); };
             ApplyMotion();
-            core.NavigationStarting += delegate { ApplyMotion(); notLoginSince = DateTime.MaxValue; };
+            core.NavigationStarting += delegate(object o, CoreWebView2NavigationStartingEventArgs e)
+            {
+                // link de canal da Twitch/Kick clicado no jogo: abre nas lives desta conta, não no lugar do jogo
+                // (login/autorização da Twitch para vincular no jogo continua aqui mesmo)
+                if (LiveSources.ParseChannelLink(e.Uri) != null)
+                {
+                    e.Cancel = true;
+                    string u = e.Uri;
+                    BeginInvoke((Action)delegate { owner.OpenLiveFromGame(Index, u); });
+                    return;
+                }
+                ApplyMotion(); notLoginSince = DateTime.MaxValue;
+            };
 
             // Popups (ex.: login) abrem dentro do mesmo painel em vez de criar outra janela.
+            // Links da Twitch/Kick vão para a aba Lives desta conta.
             core.NewWindowRequested += delegate(object o, CoreWebView2NewWindowRequestedEventArgs e)
             {
                 e.Handled = true;
+                if (LiveSources.ParseChannelLink(e.Uri) != null)
+                {
+                    string u = e.Uri;
+                    BeginInvoke((Action)delegate { owner.OpenLiveFromGame(Index, u); });
+                    return;
+                }
                 core.Navigate(e.Uri);
             };
             core.DocumentTitleChanged += delegate { owner.Tips.SetToolTip(nameBox, core.DocumentTitle); };
@@ -1512,6 +1531,25 @@ namespace PokeIdleMulti
             return null;
         }
 
+        static readonly string[] Reserved = {
+            "directory", "videos", "settings", "p", "downloads", "jobs", "login", "signup", "search", "subscriptions",
+            "wallet", "drops", "inventory", "turbo", "prime", "store", "messages", "friends", "following", "browse",
+            "categories", "category", "dashboard", "terms-of-service", "privacy-policy", "community-guidelines", "help",
+            "popout", "embed", "clips", "moderator", "u", "user", "oauth2", "authorize", "passport-callback", "activate", "creators", "brand", "privacy", "legal", "verify", "auth" };
+
+        // Só links de canal (twitch.tv/canal, kick.com/canal); clipes, categorias etc. devolvem null.
+        public static Source ParseChannelLink(string url)
+        {
+            Uri u;
+            if (!Uri.TryCreate(url ?? "", UriKind.Absolute, out u)) return null;
+            string h = u.Host.ToLowerInvariant();
+            if (h != "twitch.tv" && h != "www.twitch.tv" && h != "m.twitch.tv" && h != "kick.com" && h != "www.kick.com") return null;
+            var seg = u.AbsolutePath.Trim('/').Split('/');
+            if (seg[0].Length == 0 || Array.IndexOf(Reserved, seg[0].ToLowerInvariant()) >= 0) return null;
+            if (seg.Length > 1 && seg[1] != "" && seg[1] != "about" && seg[1] != "chat") return null; // ex.: /canal/clip/..., /canal/videos
+            return Named(h.EndsWith("kick.com") ? "kick" : "twitch", seg[0]);
+        }
+
         static Source Named(string p, string name)
         {
             return NameRx.IsMatch(name ?? "") ? new Source { P = p, C = name.ToLowerInvariant() } : null;
@@ -1704,6 +1742,15 @@ namespace PokeIdleMulti
             chanBox.Items.Clear();
             string p = platBox.SelectedIndex == 1 ? "kick:" : "twitch:";
             foreach (var f in owner.Cfg.LiveFavs) if (f.StartsWith(p)) chanBox.Items.Add(f.Substring(p.Length));
+        }
+
+        // depois que o canal foi trocado por fora (ex.: link clicado no jogo)
+        public void SyncFromConfig()
+        {
+            var src = LiveSources.Parse(Saved, "twitch");
+            platBox.SelectedIndex = src != null && src.P == "kick" ? 1 : 0;
+            chanBox.Text = src != null ? src.C : "";
+            UpdateButtons();
         }
 
         public void UpdateButtons()
@@ -2799,6 +2846,48 @@ namespace PokeIdleMulti
         }
 
         public void RefreshLiveStatus() { UpdateStatusText(); }
+
+        // Link da Twitch/Kick clicado na página de uma conta: coloca o canal numa live dessa conta
+        // e mostra a aba Lives dela. Links que não são de canal (clipes, categorias...) vão para o navegador.
+        public void OpenLiveFromGame(int acc, string url)
+        {
+            var src = LiveSources.ParseChannelLink(url);
+            if (src == null)
+            {
+                try { System.Diagnostics.Process.Start(url); } catch { }
+                return;
+            }
+            string key = src.P + ":" + src.C;
+            var ch = Cfg.LiveCh[acc];
+            int slot = Array.IndexOf(ch, key);
+            if (slot < 0)
+            {
+                int n = Cfg.LiveSlots[acc], same = 0, lastSame = -1, free = -1;
+                for (int s = 0; s < n; s++)
+                {
+                    var o = LiveSources.Parse(ch[s], "twitch");
+                    if (o == null) { if (free < 0) free = s; continue; }
+                    if (o.P == src.P) { same++; lastSame = s; }
+                }
+                if (same >= Config.MaxPerPlatform) slot = lastSame;        // já tem 3 desta plataforma: troca a última
+                else if (free >= 0) slot = free;                            // live vazia
+                else if (n < Config.MaxLives) slot = n;                     // abre mais uma
+                else slot = lastSame >= 0 ? lastSame : Config.MaxLives - 1; // cheio: troca uma
+                ch[slot] = key;
+            }
+            if (slot >= Cfg.LiveSlots[acc]) Cfg.LiveSlots[acc] = slot + 1;
+            lives[acc * Config.MaxLives + slot].SyncFromConfig();
+            Cfg.LiveAcc = acc;
+            Cfg.LiveFocus = -1;
+            SaveSoon();
+            if (inTray) ShowFromTray();
+            if (Cfg.Tab != 1) ShowTab(1); else LayoutLives();
+            if (!Cfg.LiveOn[acc] && LiveBlockReason(acc, src.P) == null) SetLivesOn(acc, true);
+            else UpdateLivesActive();
+            LayoutLives();
+            string f = Environment.GetEnvironmentVariable("POKEIDLEMULTI_LOG");
+            if (!string.IsNullOrEmpty(f)) try { File.AppendAllText(f, "link do jogo (conta" + (acc + 1) + "): " + url + " -> live" + (slot + 1) + " " + key + Environment.NewLine); } catch { }
+        }
 
         public void SetLiveAudio(int i)
         {
