@@ -4,18 +4,18 @@ App leve para Windows que roda até 4 contas do [PokeIdle](https://pokeidle.io/a
 
 ## Recursos
 
-- De 1 a 4 contas (o máximo por usuário), em grade ou com uma em foco (Ctrl+1..4, Ctrl+0 volta à grade)
-- Barra compacta; as opções ficam em ⚙ Configurações (e no menu da bandeja)
+- De 1 a 4 contas (o máximo por usuário), com 5 modos de visualização: **Grade**, **Abas**, **Destaque** (Shift+clique numa conta pequena a torna a grande), **Colunas** e **Linhas**. Ctrl+1..4 maximiza uma conta, Ctrl+Tab passa para a próxima, Ctrl+0 volta à grade
+- Interface compacta: os botões gerais ficam no canto do cabeçalho das contas, sem barra própria; as opções ficam em ⚙ Configurações (e no menu da bandeja)
 - Recuperação automática: se a página de uma conta ou o navegador interno cair, ela é reaberta sozinha
 - Aviso na bandeja quando uma conta volta para a tela de login
 - Atualização do app pelas releases do GitHub, com um clique
 - Tela adaptativa: o jogo preenche todo o espaço da conta, inclusive em ultrawide (21:9, 32:9), com pelo menos 1920x1080 de layout; dá para voltar ao 16:9 fixo em ⚙ Configurações
 - Voltar/avançar, e cada conta reabre na mesma página e rolagem
-- Volume individual, mudo por conta e "Mutar/Desmutar todas" (Ctrl+M)
+- Som único para todas as contas: o app sempre abre mudo; 🔇 ou Ctrl+M liga e desliga
 - Resolução interna reduzida (75/50/35%) para economizar GPU, mantendo o layout
 - Contador e limite de FPS, menos animações, desligar a visualização de uma conta mantendo-a rodando
-- Bandeja do sistema: continua rodando em segundo plano, com opção de congelar as contas e de iniciar com o Windows
-- Economia de CPU/RAM: pausa o desenho das contas ocultas, descarrega contas paradas no login, manda memória ociosa para o disco
+- Bandeja do sistema (fechar a janela ou INSERT): continua rodando em segundo plano, com opção de congelar as contas e de iniciar com o Windows
+- Economia de CPU/RAM: contas ocultas (outra maximizada, outra aba ou app na bandeja) nunca são desenhadas, descarrega contas paradas no login, manda a memória ociosa para o disco ao ir para a bandeja
 - Extensão [/hunt for PokeIdle](https://pokeidleguide.io/#hunt) já instalada, com atualização automática pela Chrome Web Store
 
 ## Usar
