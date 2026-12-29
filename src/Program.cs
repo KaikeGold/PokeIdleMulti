@@ -469,22 +469,9 @@ namespace PokeIdleMulti
         public bool[] ViewOff = { false, false, false, false }; // visualização desligada (página segue rodando)
         public int[] Volume = { 100, 100, 100, 100 }; // volume de cada conta, 0-100
         public int RenderScale = 100; // resolução interna das contas, em % (100, 75, 50)
+        public bool Adaptive = true;  // a página ocupa o painel todo (ultrawide); desligado = 16:9 com barras pretas
         public int Focus = -1; // -1 = grade
         public int Count = 4;  // quantas contas abrir (1-4; o jogo permite até 4 por usuário)
-        public int Tab = 0;    // 0 = Contas, 1 = Lives
-        // Lives: cada conta do jogo tem a sua Twitch e a sua Kick (perfis separados) e até 5 lives.
-        public const int MaxLives = 5, MaxPerPlatform = 3;
-        public int LiveAcc = 0;                                   // conta mostrada na aba Lives
-        public int[] LiveSlots = { 2, 2, 2, 2 };                  // quantas lives cada conta tem (0-5)
-        public bool[] LiveOn = { false, false, false, false };    // lives da conta ligadas (rodam mesmo fora da aba)
-        public bool[] LiveAuto = { false, false, false, false };  // Auto: mantém as lives nos oficiais ao vivo com pontos
-        public string[][] LiveCh = NewLiveCh();                   // "twitch:canal" / "kick:canal"
-        public string[] TwitchUser = { "", "", "", "" };          // login vinculado (só para mostrar e checar duplicata)
-        public string[] KickUser = { "", "", "", "" };
-        public int LiveAudio = -1;  // conta*5+live que toca som (as outras ficam mudas); -1 = nenhuma
-        public int LiveFocus = -1;  // live em foco na conta mostrada
-        static string[][] NewLiveCh() { var r = new string[4][]; for (int i = 0; i < 4; i++) r[i] = new[] { "", "", "", "", "" }; return r; }
-        public System.Collections.Generic.List<string> LiveFavs = new System.Collections.Generic.List<string>();
         public bool PauseHidden = true; // contas não exibidas (bandeja / atrás do foco) param de desenhar
         public bool FreezeInTray = false; // congela todas as contas enquanto o app está na bandeja
         public bool MinimalRam { get { return true; } } // sempre manda a memória ociosa para o SSD (pagefile)
@@ -521,17 +508,11 @@ namespace PokeIdleMulti
                     if (k == "url") c.Url = v;
                     else if (k == "focus") int.TryParse(v, out c.Focus);
                     else if (k == "count") { int n; if (int.TryParse(v, out n)) c.Count = Math.Max(1, Math.Min(4, n)); }
-                    else if (k == "tab") c.Tab = v == "1" ? 1 : 0;
-                    else if (k == "liveacc") { int n; if (int.TryParse(v, out n)) c.LiveAcc = Math.Max(0, Math.Min(3, n)); }
-                    else if (k == "liveaudio") int.TryParse(v, out c.LiveAudio);
-                    else if (k == "livefocus") int.TryParse(v, out c.LiveFocus);
-                    else if (k.Length == 5 && k.StartsWith("lch") && "0123".IndexOf(k[3]) >= 0 && "01234".IndexOf(k[4]) >= 0)
-                        c.LiveCh[k[3] - '0'][k[4] - '0'] = v;
-                    else if (k == "livefavs") { foreach (var f in v.Split('|')) if (f.Trim().Length > 0 && !c.LiveFavs.Contains(f.Trim())) c.LiveFavs.Add(f.Trim()); }
                     else if (k == "pausehidden") c.PauseHidden = v != "0";
                     else if (k == "reducemotion") c.ReduceMotion = v != "0";
                     else if (k == "freezetray") c.FreezeInTray = v == "1";
                     else if (k == "renderscale") { int rs; if (int.TryParse(v, out rs)) c.RenderScale = Math.Max(25, Math.Min(100, rs)); }
+                    else if (k == "adaptive") c.Adaptive = v != "0";
                     else if (k == "fps") { int.TryParse(v, out c.Fps); if (c.Fps < 5 || c.Fps > 240) c.Fps = 30; }
                     else if (k == "traytip") c.TrayTipShown = v == "1";
                     else if (k == "window") c.Window = v;
@@ -545,16 +526,9 @@ namespace PokeIdleMulti
                         else if (kind == "volume") { int vol; if (int.TryParse(v, out vol)) c.Volume[i] = Math.Max(0, Math.Min(100, vol)); }
                         else if (kind == "page") c.Pages[i] = v;
                         else if (kind == "scroll") c.Scrolls[i] = v;
-                        else if (kind == "liveslots") { int n; if (int.TryParse(v, out n)) c.LiveSlots[i] = Math.Max(0, Math.Min(MaxLives, n)); }
-                        else if (kind == "liveon") c.LiveOn[i] = v == "1";
-                        else if (kind == "liveauto") c.LiveAuto[i] = v == "1";
-                        else if (kind == "twuser") c.TwitchUser[i] = v;
-                        else if (kind == "kkuser") c.KickUser[i] = v;
                     }
                 }
                 if (c.Focus < -1 || c.Focus >= c.Count) c.Focus = -1;
-                if (c.LiveFocus < -1 || c.LiveFocus >= MaxLives) c.LiveFocus = -1;
-                if (c.LiveAudio < -1 || c.LiveAudio >= 4 * MaxLives) c.LiveAudio = -1;
                 // versão anterior abria a landing page; o jogo fica em /app
                 if (c.Url.TrimEnd('/') == "https://pokeidle.io" || c.Url.Length == 0) c.Url = Program.DefaultUrl;
             }
@@ -571,16 +545,12 @@ namespace PokeIdleMulti
                 sb.AppendLine("url=" + Url);
                 sb.AppendLine("focus=" + Focus);
                 sb.AppendLine("count=" + Count);
-                sb.AppendLine("tab=" + Tab);
-                sb.AppendLine("liveacc=" + LiveAcc);
-                sb.AppendLine("liveaudio=" + LiveAudio);
-                sb.AppendLine("livefocus=" + LiveFocus);
-                sb.AppendLine("livefavs=" + string.Join("|", LiveFavs.ToArray()));
                 sb.AppendLine("pausehidden=" + (PauseHidden ? "1" : "0"));
                 sb.AppendLine("fps=" + Fps);
                 sb.AppendLine("reducemotion=" + (ReduceMotion ? "1" : "0"));
                 sb.AppendLine("freezetray=" + (FreezeInTray ? "1" : "0"));
                 sb.AppendLine("renderscale=" + RenderScale);
+                sb.AppendLine("adaptive=" + (Adaptive ? "1" : "0"));
                 sb.AppendLine("traytip=" + (TrayTipShown ? "1" : "0"));
                 sb.AppendLine("window=" + Window);
                 for (int i = 0; i < 4; i++)
@@ -591,12 +561,6 @@ namespace PokeIdleMulti
                     sb.AppendLine("volume" + i + "=" + Volume[i]);
                     sb.AppendLine("page" + i + "=" + Pages[i]);
                     sb.AppendLine("scroll" + i + "=" + Scrolls[i]);
-                    sb.AppendLine("liveslots" + i + "=" + LiveSlots[i]);
-                    sb.AppendLine("liveon" + i + "=" + (LiveOn[i] ? "1" : "0"));
-                    sb.AppendLine("liveauto" + i + "=" + (LiveAuto[i] ? "1" : "0"));
-                    sb.AppendLine("twuser" + i + "=" + TwitchUser[i]);
-                    sb.AppendLine("kkuser" + i + "=" + KickUser[i]);
-                    for (int s = 0; s < MaxLives; s++) sb.AppendLine("lch" + i + s + "=" + LiveCh[i][s]);
                 }
                 string tmp = FilePath + ".tmp";
                 File.WriteAllText(tmp, sb.ToString(), Encoding.UTF8);
@@ -667,9 +631,6 @@ namespace PokeIdleMulti
         bool tracking;
 
         public event EventHandler ZoomFactorChanged;
-        // Lives: a página continua "visível" para o Chromium mesmo com o painel escondido (outra aba,
-        // outra conta, bandeja). Página escondida pausa/adia o vídeo, e aí a live não conta.
-        public bool AlwaysVisible;
 
         public WebHost(double scale)
         {
@@ -687,7 +648,7 @@ namespace PokeIdleMulti
         }
         // Largura/altura (px físicos) em que a página é realmente desenhada.
         public int RenderWidth { get { return RenderScale >= 1 ? Width : Math.Max(1, (int)Math.Round(Width * RenderScale)); } }
-        // mesma proporção da largura, para o layout continuar 1920x1080
+        // mesma proporção da largura, para o layout não mudar
         public int RenderHeight { get { return RenderScale >= 1 || Width < 1 ? Height : Math.Max(1, (int)Math.Round(Height * (double)RenderWidth / Width)); } }
 
         public async Task EnsureCoreWebView2Async(CoreWebView2Environment env, CoreWebView2ControllerOptions opts)
@@ -722,7 +683,7 @@ namespace PokeIdleMulti
                 ApplyRaster();
             }
             SyncBounds();
-            ctl.IsVisible = Visible || AlwaysVisible;
+            ctl.IsVisible = Visible;
         }
 
         void SetupComposition()
@@ -777,7 +738,7 @@ namespace PokeIdleMulti
         protected override void OnVisibleChanged(EventArgs e)
         {
             base.OnVisibleChanged(e);
-            if (ctl != null) try { ctl.IsVisible = Visible || AlwaysVisible; } catch { }
+            if (ctl != null) try { ctl.IsVisible = Visible; } catch { }
         }
         protected override void OnGotFocus(EventArgs e)
         {
@@ -853,6 +814,7 @@ namespace PokeIdleMulti
     class Pane : Panel
     {
         // Resolução virtual que cada conta "enxerga", independente do tamanho do painel.
+        // Na tela adaptativa é o mínimo: o lado que sobra no painel cresce além disso.
         public const int VirtualW = 1920, VirtualH = 1080;
 
         public readonly int Index;
@@ -983,23 +945,25 @@ namespace PokeIdleMulti
             return b;
         }
 
-        // Encaixa o WebView em 16:9 dentro do painel e ajusta o zoom para que a página
-        // tenha sempre um viewport de 1920x1080 CSS px (como um monitor 1080p a 100%).
-        void FitView()
+        // Tela adaptativa: o WebView ocupa o painel todo e a página tem pelo menos 1920x1080 CSS px,
+        // com o lado que sobra maior (num 21:9, ~2560x1080). Desligada: 16:9 fixo, 1920x1080 exatos,
+        // centralizado com barras pretas.
+        public void FitView()
         {
             int W = view.ClientSize.Width, H = view.ClientSize.Height;
             if (W < 16 || H < 9) return;
             double s = Math.Min((double)W / VirtualW, (double)H / VirtualH);
             int w = Math.Max(1, (int)Math.Round(VirtualW * s)), h = Math.Max(1, (int)Math.Round(VirtualH * s));
-            Web.Bounds = new Rectangle((W - w) / 2, (H - h) / 2, w, h);
+            Web.Bounds = owner.Cfg.Adaptive ? new Rectangle(0, 0, W, H) : new Rectangle((W - w) / 2, (H - h) / 2, w, h);
             ApplyScale();
         }
 
         void ApplyScale()
         {
-            if (Web.CoreWebView2 == null || Web.Width < 16) return;
+            if (Web.CoreWebView2 == null || Web.Width < 16 || Web.Height < 9) return;
             double dpi = DeviceDpi / 96.0;
-            double z = Math.Max(0.25, Web.Width / (VirtualW * dpi)); // a redução da resolução é feita pela RasterizationScale
+            double s = Math.Min((double)Web.Width / VirtualW, (double)Web.Height / VirtualH);
+            double z = Math.Max(0.25, s / dpi); // a redução da resolução é feita pela RasterizationScale
             if (Math.Abs(Web.ZoomFactor - z) > 0.0005) Web.ZoomFactor = z;
         }
 
@@ -1026,37 +990,17 @@ namespace PokeIdleMulti
             s.IsPasswordAutosaveEnabled = false;
             core.IsMuted = owner.Cfg.Muted[Index];
             await core.AddScriptToExecuteOnDocumentCreatedAsync(FpsLimiterJs);
-            await core.AddScriptToExecuteOnDocumentCreatedAsync(StreamWatchJs);
             volScriptId = null;
             ApplyVolume(); // define window.__pimVol antes do script de volume
             await core.AddScriptToExecuteOnDocumentCreatedAsync(VolumeJs);
             core.DOMContentLoaded += delegate { ApplyFps(); };
             ApplyMotion();
-            core.NavigationStarting += delegate(object o, CoreWebView2NavigationStartingEventArgs e)
-            {
-                // link de canal da Twitch/Kick clicado no jogo: abre nas lives desta conta, não no lugar do jogo
-                // (login/autorização da Twitch para vincular no jogo continua aqui mesmo)
-                if (LiveSources.ParseChannelLink(e.Uri) != null)
-                {
-                    e.Cancel = true;
-                    string u = e.Uri;
-                    BeginInvoke((Action)delegate { owner.OpenLiveFromGame(Index, u); });
-                    return;
-                }
-                ApplyMotion(); notLoginSince = DateTime.MaxValue;
-            };
+            core.NavigationStarting += delegate { ApplyMotion(); notLoginSince = DateTime.MaxValue; };
 
             // Popups (ex.: login) abrem dentro do mesmo painel em vez de criar outra janela.
-            // Links da Twitch/Kick vão para a aba Lives desta conta.
             core.NewWindowRequested += delegate(object o, CoreWebView2NewWindowRequestedEventArgs e)
             {
                 e.Handled = true;
-                if (LiveSources.ParseChannelLink(e.Uri) != null)
-                {
-                    string u = e.Uri;
-                    BeginInvoke((Action)delegate { owner.OpenLiveFromGame(Index, u); });
-                    return;
-                }
                 core.Navigate(e.Uri);
             };
             core.DocumentTitleChanged += delegate { owner.Tips.SetToolTip(nameBox, core.DocumentTitle); };
@@ -1432,33 +1376,6 @@ namespace PokeIdleMulti
         // Cloudflare Turnstile) funções nativas alteradas são detectadas e a verificação falha.
         // Limita requestAnimationFrame ao FPS escolhido (o jogo desenha em canvas a cada frame;
         // num monitor de 120-180 Hz isso multiplicava o custo de CPU/GPU por 4 contas).
-        // Só escuta (não altera nada) as mensagens que o jogo já recebe do servidor e guarda a lista de
-        // streamers oficiais da Twitch/Kick desta conta (ao vivo, com pontos, espectadores) e qual
-        // Twitch/Kick está vinculada no jogo. O app lê isso para o dropdown e o modo Auto das lives.
-        public const string StreamWatchJs =
-            "(function(){if(window!==window.top||window.__pimWs)return;window.__pimWs=1;var W=window.WebSocket;if(!W)return;" +
-            "function pick(o,k){if(!o)return null;return{login:String(o.login||''),vinc:!!(o.vinculado!=null?o.vinculado:o.login)," +
-              "of:(Array.isArray(o.oficiais)?o.oficiais:[]).map(function(c){return{c:String(c[k]||c.login||c.slug||''),n:String(c.nome||''),v:!!c.aoVivo,a:!!c.ativo,e:+c.espectadores||0}})}}" +
-            "function onMsg(ev){var d=ev.data;if(typeof d!=='string'||(d.indexOf('\"twitch\"')<0&&d.indexOf('\"kick\"')<0))return;" +
-              "try{var m=JSON.parse(d),e=m&&m.estado;if(!e)return;var s=window.__pimStream||(window.__pimStream={});" +
-              "if(e.twitch!==undefined)s.tw=pick(e.twitch,'login');if(e.kick!==undefined)s.kk=pick(e.kick,'slug');s.at=Date.now();}catch(x){}}" +
-            "function P(u,p){var ws=arguments.length>1?new W(u,p):new W(u);try{ws.addEventListener('message',onMsg);}catch(x){}return ws;}" +
-            "P.prototype=W.prototype;P.CONNECTING=0;P.OPEN=1;P.CLOSING=2;P.CLOSED=3;window.WebSocket=P;})();";
-
-        // Lista de streamers oficiais vista pelo script acima (JSON), ou null.
-        public async Task<string> ReadStreamInfoAsync()
-        {
-            var core = Web.CoreWebView2;
-            if (core == null || core.IsSuspended || frozenReason != null) return null;
-            try
-            {
-                var t = core.ExecuteScriptAsync("JSON.stringify(window.__pimStream||null)");
-                if (await Task.WhenAny(t, Task.Delay(3000)) != t) return null;
-                return t.Result;
-            }
-            catch { return null; }
-        }
-
         public const string FpsLimiterJs =
             "(function(){if(window!==window.top||window.__pimFpsInstalled)return;window.__pimFpsInstalled=true;" +
             "var orig=window.requestAnimationFrame.bind(window),cbs=new Map(),id=0,pending=false,last=0;" +
@@ -1527,464 +1444,12 @@ namespace PokeIdleMulti
         }
     }
 
-    // ---------- lives (Twitch e Kick) ----------
-    // Cada conta do jogo tem a sua própria Twitch e a sua própria Kick, em perfis separados do
-    // navegador ("twitch1".."twitch4", "kick1".."kick4"). As lives abrem a página real do canal
-    // (twitch.tv/canal, kick.com/canal) com esse login, que é o que a Twitch e a Kick reconhecem
-    // como "assistindo" (pontos do canal, bônus de streamer oficial).
-    static class LiveSources
-    {
-        public class Source { public string P, C; public string Label { get { return Name(P) + ": " + C; } } }
-
-        static readonly System.Text.RegularExpressions.Regex NameRx = new System.Text.RegularExpressions.Regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,60}$");
-
-        public static string Name(string p) { return p == "kick" ? "Kick" : "Twitch"; }
-        public static string Profile(string p, int acc) { return (p == "kick" ? "kick" : "twitch") + (acc + 1); }
-        public static string Home(string p) { return p == "kick" ? "https://kick.com" : "https://www.twitch.tv"; }
-
-        // "twitch:canal" / "kick:canal" (como fica salvo), só "canal" (usa a plataforma escolhida)
-        // ou um link de twitch.tv / kick.com.
-        public static Source Parse(string input, string defPlatform)
-        {
-            string t = (input ?? "").Trim();
-            if (t.Length == 0) return null;
-            if (t.StartsWith("kick:", StringComparison.OrdinalIgnoreCase)) return Named("kick", t.Substring(5).Trim());
-            if (t.StartsWith("twitch:", StringComparison.OrdinalIgnoreCase)) return Named("twitch", t.Substring(7).Trim());
-            if (!t.Contains(".") && !t.Contains("/")) return Named(defPlatform == "kick" ? "kick" : "twitch", t);
-            if (!t.Contains("://")) t = "https://" + t;
-            Uri u;
-            if (!Uri.TryCreate(t, UriKind.Absolute, out u)) return null;
-            string host = u.Host.ToLowerInvariant();
-            var seg = u.AbsolutePath.Trim('/').Split('/');
-            if (seg.Length > 0 && seg[0] == "popout" && seg.Length > 1) seg = new[] { seg[1] };
-            if (host == "twitch.tv" || host.EndsWith(".twitch.tv")) return seg[0] != "videos" ? Named("twitch", seg[0]) : null;
-            if (host == "kick.com" || host.EndsWith(".kick.com")) return Named("kick", seg[0]);
-            return null;
-        }
-
-        static readonly string[] Reserved = {
-            "directory", "videos", "settings", "p", "downloads", "jobs", "login", "signup", "search", "subscriptions",
-            "wallet", "drops", "inventory", "turbo", "prime", "store", "messages", "friends", "following", "browse",
-            "categories", "category", "dashboard", "terms-of-service", "privacy-policy", "community-guidelines", "help",
-            "popout", "embed", "clips", "moderator", "u", "user", "oauth2", "authorize", "passport-callback", "activate", "creators", "brand", "privacy", "legal", "verify", "auth" };
-
-        // Só links de canal (twitch.tv/canal, kick.com/canal); clipes, categorias etc. devolvem null.
-        public static Source ParseChannelLink(string url)
-        {
-            Uri u;
-            if (!Uri.TryCreate(url ?? "", UriKind.Absolute, out u)) return null;
-            string h = u.Host.ToLowerInvariant();
-            if (h != "twitch.tv" && h != "www.twitch.tv" && h != "m.twitch.tv" && h != "kick.com" && h != "www.kick.com") return null;
-            var seg = u.AbsolutePath.Trim('/').Split('/');
-            if (seg[0].Length == 0 || Array.IndexOf(Reserved, seg[0].ToLowerInvariant()) >= 0) return null;
-            if (seg.Length > 1 && seg[1] != "" && seg[1] != "about" && seg[1] != "chat") return null; // ex.: /canal/clip/..., /canal/videos
-            return Named(h.EndsWith("kick.com") ? "kick" : "twitch", seg[0]);
-        }
-
-        static Source Named(string p, string name)
-        {
-            return NameRx.IsMatch(name ?? "") ? new Source { P = p, C = name.ToLowerInvariant() } : null;
-        }
-
-        public static string Url(Source s)
-        {
-            return s.P == "kick" ? "https://kick.com/" + Uri.EscapeDataString(s.C) : "https://www.twitch.tv/" + Uri.EscapeDataString(s.C);
-        }
-
-        // Roda nas páginas das lives: começa na qualidade mais baixa (leve; dá para trocar no player)
-        // e sem o mudo do player (o som é cortado pelo app, sem o site saber: player mudo pode não contar).
-        // Também esconde os menus laterais/de cima para sobrar espaço para o vídeo e o chat.
-        public const string PageJs =
-            "try{var h=location.hostname;" +
-            "if(/(^|\\.)twitch\\.tv$/.test(h)){" +
-              "if(!localStorage.getItem('video-quality'))localStorage.setItem('video-quality',JSON.stringify({default:'160p30'}));" +
-              "localStorage.setItem('video-muted',JSON.stringify({default:false}));}" +
-            "else if(/(^|\\.)kick\\.com$/.test(h)&&window.top===window){" +
-              "localStorage.setItem('ambient_mode_enabled',JSON.stringify({state:{isOn:false},version:0}));}" +
-            "var css=/(^|\\.)twitch\\.tv$/.test(h)?" +
-              "'.top-nav,#side-nav,[data-a-target=\"side-nav-bar\"],[data-a-target=\"side-nav-bar-collapsed\"]{display:none!important}" +
-              ".twilight-main,.top-nav__menu~*{padding-top:0!important}'" +
-              ":'#sidebar-wrapper,nav.fixed.top-0{display:none!important}.header-space{padding-top:0!important;margin-top:0!important;--navbar-height:0px!important}';" +
-            "var add=function(){if(document.head&&!document.getElementById('pim-css')){var s=document.createElement('style');s.id='pim-css';s.textContent=css;document.head.appendChild(s);}};" +
-            "if(window.top===window){add();document.addEventListener('DOMContentLoaded',add);}" +
-            "}catch(e){}";
-    }
-
-    // Janela para entrar (ou trocar) na Twitch/Kick de uma conta do jogo. Usa o perfil próprio
-    // daquela conta: o login fica só ali, sem misturar com as outras contas.
-    class LinkForm : Form
-    {
-        readonly MainForm owner;
-        readonly int acc;
-        readonly string platform;
-        readonly WebView2 web;
-
-        public LinkForm(MainForm owner, int acc, string platform)
-        {
-            this.owner = owner; this.acc = acc; this.platform = platform;
-            Text = "Entrar na " + LiveSources.Name(platform) + " da " + owner.Cfg.Names[acc];
-            Icon = owner.Icon;
-            Size = new Size(1000, 760);
-            StartPosition = FormStartPosition.CenterParent;
-            var info = new Label
-            {
-                Dock = DockStyle.Top, Height = 44, Padding = new Padding(10, 6, 10, 0),
-                BackColor = Color.FromArgb(40, 60, 100), ForeColor = Color.White, Font = new Font("Segoe UI", 9.5f),
-                Text = "Entre com a conta da " + LiveSources.Name(platform) + " que será usada SÓ pela " + owner.Cfg.Names[acc] +
-                    " (cada conta do jogo precisa da sua). Depois de entrar, é só fechar esta janela." +
-                    (platform == "kick" ? "  Na Kick, clique em \"Entrar\" / \"Log In\" no canto de cima." : "")
-            };
-            web = new WebView2 { Dock = DockStyle.Fill };
-            Controls.Add(web);
-            Controls.Add(info);
-            Shown += async delegate
-            {
-                try
-                {
-                    var env = await owner.GetEnvAsync();
-                    var opts = env.CreateCoreWebView2ControllerOptions();
-                    opts.ProfileName = LiveSources.Profile(platform, acc);
-                    await web.EnsureCoreWebView2Async(env, opts);
-                    web.CoreWebView2.Settings.IsGeneralAutofillEnabled = false;
-                    // pop-ups de login (ex.: "entrar com Google") abrem nesta mesma janela
-                    web.CoreWebView2.NewWindowRequested += delegate(object o, CoreWebView2NewWindowRequestedEventArgs e)
-                    {
-                        e.Handled = true;
-                        if (e.Uri.StartsWith("https://")) web.CoreWebView2.Navigate(e.Uri);
-                    };
-                    web.CoreWebView2.Navigate(platform == "kick" ? "https://kick.com/" : "https://www.twitch.tv/login");
-                }
-                catch (Exception ex) { MessageBox.Show(this, "Não foi possível abrir:\n" + ex.Message, Text); Close(); }
-            };
-        }
-    }
-
-    class LivePane : Panel
-    {
-        public readonly int Acc, Slot;
-        public int Key { get { return Acc * Config.MaxLives + Slot; } }
-        readonly MainForm owner;
-        readonly Panel view;
-        readonly ComboBox platBox, chanBox;
-        readonly Button favBtn, audioBtn;
-        readonly Label infoLbl, msgLbl;
-        WebHost web;
-        bool loading;
-        string loadedKey; // o que está aberto agora, para não recarregar à toa
-
-        static readonly Color HeaderBg = Color.FromArgb(32, 34, 40);
-        static readonly Color Fg = Color.FromArgb(220, 220, 225);
-
-        public bool Loaded { get { return web != null; } }
-        string Saved { get { return owner.Cfg.LiveCh[Acc][Slot]; } }
-        public string Platform { get { var s = LiveSources.Parse(Saved, "twitch"); return s == null ? "" : s.P; } }
-
-        public LivePane(MainForm owner, int acc, int slot)
-        {
-            this.owner = owner;
-            Acc = acc; Slot = slot;
-            Padding = new Padding(1);
-            BackColor = Color.FromArgb(50, 52, 60);
-            Visible = false;
-            var header = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 28, BackColor = HeaderBg, WrapContents = false, Padding = new Padding(2, 2, 2, 0) };
-            var src = LiveSources.Parse(Saved, "twitch");
-            platBox = new ComboBox
-            {
-                Width = 66, DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
-                BackColor = Color.FromArgb(45, 47, 55), ForeColor = Fg, Margin = new Padding(2, 1, 2, 0)
-            };
-            platBox.Items.AddRange(new object[] { "Twitch", "Kick" });
-            platBox.SelectedIndex = src != null && src.P == "kick" ? 1 : 0;
-            owner.Tips.SetToolTip(platBox, "Plataforma desta live");
-            header.Controls.Add(platBox);
-            chanBox = new ComboBox
-            {
-                Width = 140, DropDownStyle = ComboBoxStyle.DropDown, FlatStyle = FlatStyle.Flat,
-                BackColor = Color.FromArgb(45, 47, 55), ForeColor = Fg, Margin = new Padding(0, 1, 4, 0),
-                Text = src != null ? src.C : ""
-            };
-            owner.Tips.SetToolTip(chanBox, "Nome do canal (ou cole o link da live). Enter para abrir.\nA lista mostra os favoritos.");
-            chanBox.DropDown += delegate { FillFavs(); };
-            chanBox.KeyDown += delegate(object o, KeyEventArgs e) { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Open(); } };
-            chanBox.SelectionChangeCommitted += delegate
-            {
-                var it = chanBox.SelectedItem as ChanItem;
-                string pick = it != null ? it.Channel : null;
-                BeginInvoke((Action)delegate { if (pick != null) chanBox.Text = pick; Open(); });
-            };
-            header.Controls.Add(chanBox);
-            header.Controls.Add(Btn("▶", "Abrir esta live", delegate { Open(); }));
-            favBtn = Btn("☆", "Adicionar/remover dos favoritos", delegate { ToggleFav(); });
-            header.Controls.Add(favBtn);
-            audioBtn = Btn("", "Tocar o som desta live (as outras ficam mudas)", delegate { owner.SetLiveAudio(owner.Cfg.LiveAudio == Key ? -1 : Key); });
-            header.Controls.Add(audioBtn);
-            header.Controls.Add(Btn("⟳", "Recarregar esta live", delegate { if (web != null && web.CoreWebView2 != null) web.CoreWebView2.Reload(); else owner.UpdateLivesActive(); }));
-            header.Controls.Add(Btn("⛶", "Focar esta live / voltar à grade (Ctrl+" + (slot + 1) + ")", delegate { owner.ToggleLiveFocus(Slot); }));
-            infoLbl = new Label { AutoSize = true, ForeColor = Color.FromArgb(150, 150, 160), Margin = new Padding(6, 5, 0, 0) };
-            header.Controls.Add(infoLbl);
-
-            view = new Panel { Dock = DockStyle.Fill, BackColor = Color.Black };
-            view.Resize += delegate { ApplyZoom(); };
-            msgLbl = new Label
-            {
-                Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, ForeColor = Color.FromArgb(150, 150, 160),
-                BackColor = Color.FromArgb(18, 19, 23), Font = new Font("Segoe UI", 10f)
-            };
-            view.Controls.Add(msgLbl);
-            Controls.Add(view);
-            Controls.Add(header);
-            UpdateButtons();
-            ShowIdle();
-        }
-
-        Button Btn(string text, string tip, EventHandler click)
-        {
-            var b = new Button
-            {
-                Text = text, Width = 26, Height = 22, FlatStyle = FlatStyle.Flat, ForeColor = Fg,
-                BackColor = Color.FromArgb(45, 47, 55), Margin = new Padding(1, 1, 1, 0), Font = new Font("Segoe UI Symbol", 8.5f), TabStop = false
-            };
-            b.FlatAppearance.BorderSize = 0;
-            b.Click += click;
-            owner.Tips.SetToolTip(b, tip);
-            return b;
-        }
-
-        void ShowMsg(string t) { msgLbl.Text = t; msgLbl.Visible = true; msgLbl.BringToFront(); }
-
-        // A página "enxerga" uns 1280 px de largura mesmo num painel pequeno: assim a Twitch/Kick
-        // mostram o layout de PC (vídeo + chat) em vez do de celular.
-        void ApplyZoom()
-        {
-            if (web == null || web.CoreWebView2 == null || view.Width < 50 || !Visible) return;
-            double z = Math.Max(0.35, Math.Min(1.0, view.Width / 1280.0));
-            if (Math.Abs(web.ZoomFactor - z) > 0.005) web.ZoomFactor = z;
-        }
-
-        // mensagem quando a live não está aberta (explica o porquê)
-        public void ShowIdle()
-        {
-            if (web != null) return;
-            var src = LiveSources.Parse(Saved, "twitch");
-            string why = owner.LiveBlockReason(Acc, src == null ? null : src.P);
-            if (src == null) ShowMsg("Escolha Twitch ou Kick, digite o canal acima e tecle Enter.");
-            else if (why != null) ShowMsg(src.Label + "\n\n" + why);
-            else ShowMsg(src.Label + "\n\nLives desta conta desligadas. Use \"▶ Ligar lives\" acima.");
-            infoLbl.Text = "";
-        }
-
-        // item do dropdown: mostra status/espectadores, mas o que vai para a caixa é só o canal
-        class ChanItem
-        {
-            public string Channel, Display;
-            public override string ToString() { return Display; }
-        }
-
-        // Dropdown: primeiro os oficiais ao vivo com pontos (os que contam para o bônus do jogo),
-        // depois os ao vivo ainda sem pontos, depois os favoritos.
-        void FillFavs()
-        {
-            chanBox.Items.Clear();
-            string plat = platBox.SelectedIndex == 1 ? "kick" : "twitch";
-            var seen = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var offs = owner.OfficialsFor(Acc, plat);
-            foreach (bool withPoints in new[] { true, false })
-                foreach (var o in offs)
-                {
-                    if (!o.Live || o.Points != withPoints || !seen.Add(o.Channel)) continue;
-                    chanBox.Items.Add(new ChanItem
-                    {
-                        Channel = o.Channel,
-                        Display = (withPoints ? "● " : "○ ") + o.Name + " · " + o.Viewers.ToString("N0") + (withPoints ? " · pontos" : " · ao vivo, sem pontos")
-                    });
-                }
-            string p = plat + ":";
-            foreach (var f in owner.Cfg.LiveFavs)
-                if (f.StartsWith(p) && seen.Add(f.Substring(p.Length)))
-                    chanBox.Items.Add(new ChanItem { Channel = f.Substring(p.Length), Display = "★ " + f.Substring(p.Length) });
-            if (chanBox.Items.Count == 0)
-                chanBox.Items.Add(new ChanItem { Channel = chanBox.Text, Display = offs.Count == 0 ? "(abra a conta no jogo para ver os oficiais)" : "(nenhum oficial ao vivo agora)" });
-        }
-
-        // depois que o canal foi trocado por fora (ex.: link clicado no jogo)
-        public void SyncFromConfig()
-        {
-            var src = LiveSources.Parse(Saved, "twitch");
-            platBox.SelectedIndex = src != null && src.P == "kick" ? 1 : 0;
-            chanBox.Text = src != null ? src.C : "";
-            UpdateButtons();
-        }
-
-        public void UpdateButtons()
-        {
-            string ch = Saved;
-            bool fav = ch.Length > 0 && owner.Cfg.LiveFavs.Contains(ch);
-            favBtn.Text = fav ? "★" : "☆";
-            favBtn.ForeColor = fav ? Color.Gold : Fg;
-            bool audio = owner.Cfg.LiveAudio == Key;
-            audioBtn.Text = audio ? "🔊" : "🔇";
-            audioBtn.BackColor = audio ? Color.FromArgb(40, 90, 60) : Color.FromArgb(45, 47, 55);
-        }
-
-        void ToggleFav()
-        {
-            string ch = Saved;
-            if (ch.Length == 0) return;
-            if (owner.Cfg.LiveFavs.Contains(ch)) owner.Cfg.LiveFavs.Remove(ch); else owner.Cfg.LiveFavs.Add(ch);
-            owner.SaveSoon();
-            UpdateButtons();
-        }
-
-        void Open()
-        {
-            string text = chanBox.Text.Trim();
-            var sel = chanBox.SelectedItem as ChanItem; // escolhido pelo teclado: a caixa mostra o texto do item
-            if (sel != null && text == sel.Display.Trim()) text = sel.Channel;
-            if (text.Length == 0)
-            {
-                owner.Cfg.LiveCh[Acc][Slot] = "";
-                owner.SaveSoon(); UpdateButtons(); owner.UpdateLivesActive();
-                return;
-            }
-            var src = LiveSources.Parse(text, platBox.SelectedIndex == 1 ? "kick" : "twitch");
-            if (src == null)
-            {
-                MessageBox.Show(owner, "Não reconheci \"" + text + "\".\nDigite só o nome do canal ou cole o link da Twitch/Kick.", "PokeIdle Multi", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
-            // até 3 lives da mesma plataforma por conta
-            int same = 0;
-            for (int s = 0; s < owner.Cfg.LiveSlots[Acc]; s++)
-            {
-                if (s == Slot) continue;
-                var o = LiveSources.Parse(owner.Cfg.LiveCh[Acc][s], "twitch");
-                if (o != null && o.P == src.P) same++;
-            }
-            if (same >= Config.MaxPerPlatform)
-            {
-                MessageBox.Show(owner, owner.Cfg.Names[Acc] + " já tem " + Config.MaxPerPlatform + " lives na " + LiveSources.Name(src.P) +
-                    ".\nO máximo por conta é " + Config.MaxPerPlatform + " numa plataforma e o resto na outra.", "PokeIdle Multi", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-            platBox.SelectedIndex = src.P == "kick" ? 1 : 0;
-            chanBox.Text = src.C;
-            owner.Cfg.LiveCh[Acc][Slot] = src.P + ":" + src.C;
-            owner.SaveSoon();
-            UpdateButtons();
-            if (!owner.Cfg.LiveOn[Acc] && owner.LiveBlockReason(Acc, src.P) == null) owner.SetLivesOn(Acc, true);
-            else owner.UpdateLivesActive();
-        }
-
-        public void ApplyAudio()
-        {
-            UpdateButtons();
-            if (web != null && web.CoreWebView2 != null) web.CoreWebView2.IsMuted = owner.Cfg.LiveAudio != Key;
-        }
-
-        // Fecha o navegador desta live (libera RAM/CPU/rede).
-        public void Unload()
-        {
-            loadedKey = null;
-            if (web != null)
-            {
-                var w = web;
-                web = null;
-                view.Controls.Remove(w);
-                try { w.Dispose(); } catch { }
-            }
-            ShowIdle();
-        }
-
-        public async Task LoadAsync()
-        {
-            var src = LiveSources.Parse(Saved, "twitch");
-            if (src == null) { Unload(); return; }
-            string key = Saved;
-            if (loading || (web != null && loadedKey == key)) return;
-            loading = true;
-            try
-            {
-                // trocou de plataforma: o perfil (login) muda, então recria o navegador
-                if (web != null && loadedKey != null && !loadedKey.StartsWith(src.P + ":")) Unload();
-                infoLbl.Text = src.Label;
-                if (web == null)
-                {
-                    var w = new WebHost(1) { Dock = DockStyle.Fill, AlwaysVisible = true };
-                    view.Controls.Add(w);
-                    var env = await owner.GetEnvAsync();
-                    var opts = env.CreateCoreWebView2ControllerOptions();
-                    opts.ProfileName = LiveSources.Profile(src.P, Acc); // login da Twitch/Kick desta conta
-                    await w.EnsureCoreWebView2Async(env, opts);
-                    var core = w.CoreWebView2;
-                    core.Settings.IsStatusBarEnabled = false;
-                    core.Settings.IsGeneralAutofillEnabled = false;
-                    core.Settings.IsPasswordAutosaveEnabled = false;
-                    await core.AddScriptToExecuteOnDocumentCreatedAsync(LiveSources.PageJs);
-                    // links para outros canais/sites abrem no navegador padrão
-                    core.NewWindowRequested += delegate(object o, CoreWebView2NewWindowRequestedEventArgs e)
-                    {
-                        e.Handled = true;
-                        if (e.Uri.StartsWith("https://") || e.Uri.StartsWith("http://"))
-                            try { System.Diagnostics.Process.Start(e.Uri); } catch { }
-                    };
-                    core.ProcessFailed += delegate(object o, CoreWebView2ProcessFailedEventArgs e)
-                    {
-                        if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited || e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
-                            BeginInvoke((Action)delegate { try { core.Reload(); } catch { } });
-                    };
-                    w.ZoomFactorChanged += delegate { ApplyZoom(); }; // o site/Ctrl+roda não mudam o zoom
-                    core.NavigationCompleted += delegate { ApplyZoom(); };
-                    web = w;
-                    ApplyZoom();
-                }
-                web.CoreWebView2.IsMuted = owner.Cfg.LiveAudio != Key;
-                web.CoreWebView2.Navigate(LiveSources.Url(src));
-                loadedKey = key;
-                msgLbl.Visible = false;
-                web.BringToFront();
-                owner.RefreshLiveStatus();
-                Log("abrindo " + LiveSources.Url(src) + " no perfil " + LiveSources.Profile(src.P, Acc));
-            }
-            catch (Exception ex)
-            {
-                Log("erro ao abrir live: " + ex.Message);
-                Unload();
-                ShowMsg("Não foi possível abrir a live:\n" + ex.Message);
-            }
-            finally { loading = false; }
-        }
-
-        void Log(string msg)
-        {
-            string f = Environment.GetEnvironmentVariable("POKEIDLEMULTI_LOG");
-            if (string.IsNullOrEmpty(f)) return;
-            try { File.AppendAllText(f, DateTime.Now.ToString("HH:mm:ss") + " conta" + (Acc + 1) + " live" + (Slot + 1) + ": " + msg + Environment.NewLine); } catch { }
-        }
-    }
-
     class MainForm : Form
     {
         public readonly Config Cfg = Config.Load();
         public readonly ToolTip Tips = new ToolTip();
         readonly Pane[] panes = new Pane[4];
-        readonly LivePane[] lives = new LivePane[4 * Config.MaxLives];
-        readonly Panel stage, liveStage, liveGrid;
-        readonly Button[] liveAccBtns = new Button[4];
-        Button twBtn, twOutBtn, kkBtn, kkOutBtn, liveOnBtn;
-        Label twLbl, kkLbl, liveWarnLbl;
-        Button liveAutoBtn;
-        readonly StreamInfo[] streamInfo = new StreamInfo[4];
-        readonly System.Windows.Forms.Timer streamTimer = new System.Windows.Forms.Timer { Interval = 30000 };
-
-        public class Official { public string Channel, Name; public bool Live, Points; public int Viewers; }
-        public class StreamInfo
-        {
-            public string TwLogin = "", KkLogin = "";
-            public System.Collections.Generic.List<Official> Tw = new System.Collections.Generic.List<Official>(), Kk = new System.Collections.Generic.List<Official>();
-            public DateTime At;
-        }
-        ComboBox liveSlotsBox;
-        readonly Button tabAccounts, tabLives, reloadAllBtn, allViewBtn;
+        readonly Panel stage;
         readonly ContextMenuStrip settingsMenu;
         readonly Button gridBtn, updateBtn;
         readonly Label statusLbl;
@@ -2016,26 +1481,18 @@ namespace PokeIdleMulti
 
             // Barra de cima compacta: só as ações do dia a dia; o resto fica em ⚙ Configurações.
             var top = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Color.FromArgb(28, 30, 36), WrapContents = true, Padding = new Padding(4, 4, 4, 4) };
-            tabAccounts = TopBtn("🎮 Contas", delegate { ShowTab(0); });
-            tabLives = TopBtn("📺 Lives", delegate { ShowTab(1); });
-            Tips.SetToolTip(tabAccounts, "Suas contas do jogo (Ctrl+Tab alterna)");
-            Tips.SetToolTip(tabLives, "Lives da Twitch e da Kick de cada conta (Ctrl+Tab alterna)");
-            top.Controls.Add(tabAccounts);
-            top.Controls.Add(tabLives);
-            top.Controls.Add(new Label { Width = 1, Height = 22, BackColor = Color.FromArgb(70, 72, 80), Margin = new Padding(6, 1, 2, 0) });
             var settingsBtn = TopBtn("⚙ Configurações", null);
             settingsMenu = new ContextMenuStrip();
             settingsMenu.Opening += delegate { BuildSettingsMenu(settingsMenu.Items, false); };
             settingsBtn.Click += delegate { settingsMenu.Show(settingsBtn, new Point(0, settingsBtn.Height)); };
             top.Controls.Add(settingsBtn);
-            reloadAllBtn = TopBtn("⟳ Recarregar todas", delegate { ReloadAll(); });
-            top.Controls.Add(reloadAllBtn);
+            top.Controls.Add(TopBtn("⟳ Recarregar todas", delegate { ReloadAll(); }));
             muteAllBtn = TopBtn("Mutar todas", delegate { ToggleMuteAll(); });
             top.Controls.Add(muteAllBtn);
-            gridBtn = TopBtn("▦ Grade", delegate { if (Cfg.Tab == 1) SetLiveFocus(-1); else SetFocus(-1); });
-            Tips.SetToolTip(gridBtn, "Volta para a grade (Ctrl+0). Ctrl+1..4 foca uma conta, Ctrl+1..5 uma live.");
+            gridBtn = TopBtn("▦ Grade", delegate { SetFocus(-1); });
+            Tips.SetToolTip(gridBtn, "Volta para a grade com todas as contas (Ctrl+0). Ctrl+1..4 foca uma conta.");
             top.Controls.Add(gridBtn);
-            allViewBtn = TopBtn("👁 Todas", delegate
+            var allViewBtn = TopBtn("👁 Todas", delegate
             {
                 bool anyOn = false;
                 for (int k = 0; k < Cfg.Count; k++) if (!Cfg.ViewOff[k]) anyOn = true;
@@ -2060,19 +1517,6 @@ namespace PokeIdleMulti
             }
             stage.Resize += delegate { LayoutPanes(); };
             Controls.Add(stage);
-            liveStage = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(50, 52, 60), Visible = false };
-            liveGrid = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(50, 52, 60) };
-            for (int a = 0; a < 4; a++)
-                for (int sl = 0; sl < Config.MaxLives; sl++)
-                {
-                    var lp = new LivePane(this, a, sl);
-                    lives[lp.Key] = lp;
-                    liveGrid.Controls.Add(lp);
-                }
-            liveGrid.Resize += delegate { LayoutLives(); };
-            liveStage.Controls.Add(liveGrid);
-            liveStage.Controls.Add(BuildLiveBar());
-            Controls.Add(liveStage);
             Controls.Add(top);
 
             // Bandeja do sistema: o mesmo menu de configurações, montado na hora de abrir
@@ -2114,7 +1558,6 @@ namespace PokeIdleMulti
                 DumpMenuForTest();
                 await InitWebViews();
             };
-            ApplyTabUi();
             LayoutPanes();
         }
 
@@ -2152,7 +1595,6 @@ namespace PokeIdleMulti
             envOpts.AdditionalBrowserArguments =
                 (Cfg.PauseHidden ? "" : "--disable-background-timer-throttling ") +
                 "--disable-backgrounding-occluded-windows " +
-                "--autoplay-policy=no-user-gesture-required " + // lives começam a tocar sozinhas
                 // NÃO desligar o isolamento por site (--disable-site-isolation-trials / site-per-process):
                 // com o captcha da Cloudflare no mesmo processo da página, a verificação falha.
                 // caches/texturas menores e V8 priorizando memória (testado: -14% RAM, mesma CPU)
@@ -2220,13 +1662,6 @@ namespace PokeIdleMulti
                 await GetEnvAsync();
                 foreach (var p in Active) await p.InitAsync();
                 LayoutPanes();
-                LayoutLives();
-                UpdateLivesActive();
-                if (Environment.GetEnvironmentVariable("POKEIDLEMULTI_NO_PROBE") == null) // só para testes
-                    for (int a = 0; a < Cfg.Count; a++) await RefreshLinksAsync(a, null);
-                streamTimer.Tick += async delegate { await RefreshStreamInfoAsync(); };
-                streamTimer.Start();
-                var ig0 = Task.Delay(8000).ContinueWith(delegate { BeginInvoke((Action)delegate { var ig1 = RefreshStreamInfoAsync(); }); });
                 scrollTimer.Start();
                 lastTrim = DateTime.Now.AddSeconds(-90); // 1ª limpeza ~30 s depois de carregar as contas
                 // atualizações: extensão /hunt a cada 6 h e o app a cada 12 h (a 1ª ~20 s depois de abrir)
@@ -2331,6 +1766,9 @@ namespace PokeIdleMulti
             items.Add(res);
             items.Add(new ToolStripSeparator());
 
+            AddCheck(items, "Tela adaptativa (preenche o ultrawide)", Cfg.Adaptive,
+                "O jogo ocupa todo o espaço de cada conta, em qualquer proporção de tela. Desligada, fica em 16:9 com barras pretas.",
+                delegate(bool on) { Cfg.Adaptive = on; foreach (var p in Active) p.FitView(); SaveSoon(); });
             AddCheck(items, "Pausar desenho das contas ocultas", Cfg.PauseHidden,
                 "Na bandeja e atrás do modo foco as contas param de desenhar: quase zero GPU/CPU. O jogo continua rodando.",
                 delegate(bool on) { Cfg.PauseHidden = on; LayoutPanes(); SaveSoon(); });
@@ -2416,14 +1854,6 @@ namespace PokeIdleMulti
         void UpdateStatusText()
         {
             if (statusLbl == null) return;
-            if (Cfg.Tab == 1)
-            {
-                int open = 0;
-                foreach (var l in lives) if (l != null && l.Loaded) open++;
-                statusLbl.Text = open + (open == 1 ? " live aberta" : " lives abertas") + " · som: " +
-                    (Cfg.LiveAudio >= 0 ? Cfg.Names[Cfg.LiveAudio / Config.MaxLives] + ", live " + (Cfg.LiveAudio % Config.MaxLives + 1) : "nenhuma");
-                return;
-            }
             statusLbl.Text = Cfg.Count + (Cfg.Count == 1 ? " conta" : " contas") + " · " +
                 (Cfg.Fps >= 240 ? "FPS sem limite" : Cfg.Fps + " fps") + " · resolução " + Cfg.RenderScale + "%";
         }
@@ -2590,582 +2020,56 @@ namespace PokeIdleMulti
         // Grade (colunas x linhas escolhidas para as contas ficarem o maior possível em 16:9),
         // ou modo foco: a conta escolhida cobre a área toda e as outras ficam por baixo
         // (com "Pausar desenho das ocultas" elas param de desenhar, mas o jogo segue aberto).
-        // Coloca n painéis na área W x H: colunas/linhas escolhidas para o 16:9 ficar o maior possível,
-        // última linha incompleta centralizada. focus >= 0: esse ocupa tudo e fica por cima.
-        static void Grid(Control[] items, int n, int W, int H, int focus)
+        void LayoutPanes()
         {
+            int W = stage.ClientSize.Width, H = stage.ClientSize.Height;
+            if (W <= 0 || H <= 0) return;
+            int n = Cfg.Count;
             int cols = 1; double best = -1;
             for (int c = 1; c <= n; c++)
             {
                 int r = (n + c - 1) / c;
-                double sc = Math.Min(W / (double)c / 16.0, (H / (double)r - 28) / 9.0); // 28 = cabeçalho
-                if (sc > best + 0.01) { best = sc; cols = c; }
+                double s = Math.Min(W / (double)c / 16.0, (H / (double)r - 28) / 9.0); // 28 = cabeçalho da conta
+                if (s > best + 0.01) { best = s; cols = c; }
             }
             int rows = (n + cols - 1) / cols;
-            for (int k = 0; k < items.Length; k++)
+            for (int k = 0; k < 4; k++)
             {
-                if (k >= n) { items[k].Visible = false; continue; }
+                if (k >= n) { panes[k].Visible = false; continue; }
                 int c = k % cols, r = k / cols;
                 int inRow = Math.Min(cols, n - r * cols);
+                // última linha incompleta fica centralizada
                 double cw = W / (double)cols, ch = H / (double)rows;
                 double x0 = (cols - inRow) * cw / 2;
                 int x = (int)Math.Round(x0 + c * cw), y = (int)Math.Round(r * ch);
                 int x2 = (int)Math.Round(x0 + (c + 1) * cw), y2 = (int)Math.Round((r + 1) * ch);
-                items[k].Bounds = new Rectangle(x, y, x2 - x, y2 - y);
-                if (!items[k].Visible) items[k].Visible = true;
+                panes[k].Bounds = new Rectangle(x, y, x2 - x, y2 - y);
+                if (!panes[k].Visible) panes[k].Visible = true;
             }
-            if (focus >= 0 && focus < n)
+            int f = Cfg.Focus;
+            if (f >= 0 && f < n)
             {
-                items[focus].Bounds = new Rectangle(0, 0, W, H);
-                items[focus].BringToFront();
+                panes[f].Bounds = new Rectangle(0, 0, W, H);
+                panes[f].BringToFront();
             }
-        }
-
-        void LayoutPanes()
-        {
-            int W = stage.ClientSize.Width, H = stage.ClientSize.Height;
-            if (W > 0 && H > 0) Grid(panes, Cfg.Count, W, H, Cfg.Focus);
             UpdateHidden();
-        }
-
-        void LayoutLives()
-        {
-            if (liveGrid == null || lives[lives.Length - 1] == null) return;
-            if (Cfg.LiveAcc >= Cfg.Count) Cfg.LiveAcc = 0;
-            int a = Cfg.LiveAcc, n = Cfg.LiveSlots[a];
-            for (int k = 0; k < lives.Length; k++) if (k / Config.MaxLives != a && lives[k].Visible) lives[k].Visible = false;
-            var mine = new Control[Config.MaxLives];
-            for (int s = 0; s < Config.MaxLives; s++) mine[s] = lives[a * Config.MaxLives + s];
-            int W = liveGrid.ClientSize.Width, H = liveGrid.ClientSize.Height;
-            if (W > 0 && H > 0) Grid(mine, n, W, H, Cfg.LiveFocus < n ? Cfg.LiveFocus : -1);
-            UpdateLiveBar();
-        }
-
-        // ---------- abas ----------
-        void ShowTab(int t)
-        {
-            if (Cfg.Tab == t) return;
-            Cfg.Tab = t;
-            SaveSoon();
-            ApplyTabUi();
-            LayoutPanes();
-            LayoutLives();
-        }
-
-        void ApplyTabUi()
-        {
-            bool lv = Cfg.Tab == 1;
-            stage.Visible = !lv;
-            liveStage.Visible = lv;
-            tabAccounts.BackColor = lv ? Color.FromArgb(55, 58, 68) : Color.FromArgb(70, 100, 170);
-            tabLives.BackColor = lv ? Color.FromArgb(70, 100, 170) : Color.FromArgb(55, 58, 68);
-            reloadAllBtn.Visible = muteAllBtn.Visible = allViewBtn.Visible = !lv;
-            UpdateStatusText();
-        }
-
-        // ---------- lives por conta ----------
-        // Barra da aba Lives: escolhe a conta, mostra a Twitch/Kick vinculada a ela e liga/desliga as lives.
-        Control BuildLiveBar()
-        {
-            var bar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Color.FromArgb(36, 38, 46), WrapContents = true, Padding = new Padding(4, 4, 4, 4) };
-            for (int a = 0; a < 4; a++)
-            {
-                int v = a;
-                liveAccBtns[a] = TopBtn("", delegate { SelectLiveAcc(v); });
-                Tips.SetToolTip(liveAccBtns[a], "Ver as lives desta conta (● = lives ligadas)");
-                bar.Controls.Add(liveAccBtns[a]);
-            }
-            bar.Controls.Add(new Label { Width = 1, Height = 22, BackColor = Color.FromArgb(70, 72, 80), Margin = new Padding(8, 1, 4, 0) });
-            twLbl = new Label { AutoSize = true, Margin = new Padding(4, 5, 0, 0) };
-            bar.Controls.Add(twLbl);
-            twBtn = TopBtn("", delegate { var ig = OpenLinkAsync(Cfg.LiveAcc, "twitch"); });
-            bar.Controls.Add(twBtn);
-            twOutBtn = TopBtn("Sair", delegate { var ig = SignOutAsync(Cfg.LiveAcc, "twitch"); });
-            bar.Controls.Add(twOutBtn);
-            kkLbl = new Label { AutoSize = true, Margin = new Padding(14, 5, 0, 0) };
-            bar.Controls.Add(kkLbl);
-            kkBtn = TopBtn("", delegate { var ig = OpenLinkAsync(Cfg.LiveAcc, "kick"); });
-            bar.Controls.Add(kkBtn);
-            kkOutBtn = TopBtn("Sair", delegate { var ig = SignOutAsync(Cfg.LiveAcc, "kick"); });
-            bar.Controls.Add(kkOutBtn);
-            bar.Controls.Add(new Label { Width = 1, Height = 22, BackColor = Color.FromArgb(70, 72, 80), Margin = new Padding(10, 1, 4, 0) });
-            bar.Controls.Add(new Label { Text = "Lives:", AutoSize = true, ForeColor = Color.FromArgb(200, 200, 205), Margin = new Padding(4, 5, 0, 0) });
-            liveSlotsBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 42, FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(55, 58, 68), ForeColor = Color.White, Margin = new Padding(2, 1, 0, 0) };
-            for (int n = 0; n <= Config.MaxLives; n++) liveSlotsBox.Items.Add(n.ToString());
-            liveSlotsBox.SelectionChangeCommitted += delegate { SetLiveSlots(Cfg.LiveAcc, liveSlotsBox.SelectedIndex); };
-            Tips.SetToolTip(liveSlotsBox, "Quantas lives esta conta assiste (até " + Config.MaxLives + ", no máximo " + Config.MaxPerPlatform + " na mesma plataforma).");
-            bar.Controls.Add(liveSlotsBox);
-            liveOnBtn = TopBtn("", delegate { SetLivesOn(Cfg.LiveAcc, !Cfg.LiveOn[Cfg.LiveAcc]); });
-            Tips.SetToolTip(liveOnBtn, "Ligadas, as lives desta conta continuam rodando em qualquer aba e na bandeja.");
-            bar.Controls.Add(liveOnBtn);
-            liveAutoBtn = TopBtn("", delegate { SetLiveAuto(Cfg.LiveAcc, !Cfg.LiveAuto[Cfg.LiveAcc]); });
-            Tips.SetToolTip(liveAutoBtn, "Auto: o app mantém as lives desta conta nos streamers oficiais que estão ao vivo\ne com pontos ativos (a lista vem do próprio jogo). Quando uma live acaba, troca por outra.");
-            bar.Controls.Add(liveAutoBtn);
-            liveWarnLbl = new Label { AutoSize = true, Margin = new Padding(12, 5, 0, 0) };
-            bar.Controls.Add(liveWarnLbl);
-            return bar;
-        }
-
-        void UpdateLiveBar()
-        {
-            if (liveOnBtn == null) return;
-            int a = Cfg.LiveAcc;
-            for (int b = 0; b < 4; b++)
-            {
-                liveAccBtns[b].Visible = b < Cfg.Count;
-                liveAccBtns[b].Text = Cfg.Names[b] + (Cfg.LiveOn[b] ? "  ●" : "");
-                liveAccBtns[b].BackColor = b == a ? Color.FromArgb(70, 100, 170) : Color.FromArgb(55, 58, 68);
-            }
-            LinkUi(a, "twitch", twLbl, twBtn, twOutBtn);
-            LinkUi(a, "kick", kkLbl, kkBtn, kkOutBtn);
-            if (liveSlotsBox.SelectedIndex != Cfg.LiveSlots[a]) liveSlotsBox.SelectedIndex = Cfg.LiveSlots[a];
-            bool on = Cfg.LiveOn[a];
-            liveOnBtn.Text = on ? "■ Desligar lives" : "▶ Ligar lives";
-            liveOnBtn.BackColor = on ? Color.FromArgb(40, 110, 60) : Color.FromArgb(55, 58, 68);
-            liveAutoBtn.Text = Cfg.LiveAuto[a] ? "⚡ Auto ligado" : "⚡ Auto";
-            liveAutoBtn.BackColor = Cfg.LiveAuto[a] ? Color.FromArgb(120, 90, 20) : Color.FromArgb(55, 58, 68);
-            string warn = GameLinkWarning(a);
-            foreach (var p in new[] { "twitch", "kick" })
-            {
-                string r = LiveBlockReason(a, p);
-                if (r != null && (p == "twitch" ? Cfg.TwitchUser[a] : Cfg.KickUser[a]).Length > 0) warn = r.Replace("\n", " ");
-            }
-            liveWarnLbl.ForeColor = warn != null ? Color.FromArgb(255, 120, 110) : Color.FromArgb(140, 140, 150);
-            liveWarnLbl.Text = warn ?? (Cfg.LiveSlots[a] == 0 ? "Esta conta está sem lives: escolha quantas em \"Lives\"." : OfficialSummary(a));
-        }
-
-        void LinkUi(int a, string p, Label lbl, Button btn, Button outBtn)
-        {
-            string u = p == "kick" ? Cfg.KickUser[a] : Cfg.TwitchUser[a];
-            string n = LiveSources.Name(p);
-            bool dup = u.Length > 0 && LiveBlockReason(a, p) != null;
-            lbl.Text = n + ": " + (u.Length == 0 ? "não vinculada" : u == "?" ? "conectada" : "@" + u) + (dup ? "  ⚠" : u.Length > 0 ? "  ✓" : "");
-            lbl.ForeColor = u.Length == 0 ? Color.FromArgb(150, 150, 160) : dup ? Color.FromArgb(255, 120, 110) : Color.FromArgb(120, 210, 140);
-            btn.Text = u.Length == 0 ? "Entrar na " + n : "Trocar";
-            outBtn.Visible = u.Length > 0;
-            Tips.SetToolTip(btn, "Entrar na " + n + " que será usada só pela " + Cfg.Names[a] + ".");
-        }
-
-        // ---------- streamers oficiais (lista que o jogo mostra na janela de bônus Twitch/Kick) ----------
-        public System.Collections.Generic.List<Official> OfficialsFor(int acc, string p)
-        {
-            var si = streamInfo[acc];
-            var l = si == null ? new System.Collections.Generic.List<Official>() : new System.Collections.Generic.List<Official>(p == "kick" ? si.Kk : si.Tw);
-            l.Sort(delegate(Official x, Official y) { return y.Viewers.CompareTo(x.Viewers); });
-            return l;
-        }
-
-        string OfficialSummary(int a)
-        {
-            var si = streamInfo[a];
-            if (si == null) return "Oficiais ao vivo: abra/logue esta conta no jogo para o app ver a lista.";
-            int tw = 0, kk = 0;
-            foreach (var o in si.Tw) if (o.Live && o.Points) tw++;
-            foreach (var o in si.Kk) if (o.Live && o.Points) kk++;
-            return "Oficiais ao vivo com pontos: Twitch " + tw + " · Kick " + kk + " (veja no ▾ de cada live)";
-        }
-
-        // A Twitch/Kick logada aqui tem que ser a mesma vinculada a esta conta dentro do jogo.
-        string GameLinkWarning(int a)
-        {
-            var si = streamInfo[a];
-            if (si == null) return null;
-            foreach (var p in new[] { "twitch", "kick" })
-            {
-                string game = p == "kick" ? si.KkLogin : si.TwLogin, here = p == "kick" ? Cfg.KickUser[a] : Cfg.TwitchUser[a];
-                if (game.Length > 0 && here.Length > 0 && here != "?" && !string.Equals(game, here, StringComparison.OrdinalIgnoreCase))
-                    return "No jogo a " + Cfg.Names[a] + " está vinculada à " + LiveSources.Name(p) + " @" + game + ", mas aqui está logada a @" + here + ": as lives não contam. Use \"Trocar\".";
-            }
-            return null;
-        }
-
-        async Task RefreshStreamInfoAsync()
-        {
-            var js = new System.Web.Script.Serialization.JavaScriptSerializer();
-            foreach (var p in Active)
-            {
-                string raw = await p.ReadStreamInfoAsync();
-                if (raw == null) continue;
-                try
-                {
-                    string json = js.Deserialize<string>(raw);
-                    if (string.IsNullOrEmpty(json) || json == "null") continue;
-                    var d = js.Deserialize<System.Collections.Generic.Dictionary<string, object>>(json);
-                    var si = streamInfo[p.Index] ?? new StreamInfo();
-                    ReadSide(d, "tw", ref si.TwLogin, si.Tw);
-                    ReadSide(d, "kk", ref si.KkLogin, si.Kk);
-                    si.At = DateTime.Now;
-                    streamInfo[p.Index] = si;
-                }
-                catch { }
-            }
-            for (int a = 0; a < Cfg.Count; a++) RunAuto(a);
-            UpdateLiveBar();
-        }
-
-        static void ReadSide(System.Collections.Generic.Dictionary<string, object> d, string key, ref string login, System.Collections.Generic.List<Official> list)
-        {
-            object o;
-            if (!d.TryGetValue(key, out o)) return;
-            var side = o as System.Collections.Generic.Dictionary<string, object>;
-            list.Clear();
-            login = "";
-            if (side == null) return;
-            object v;
-            if (side.TryGetValue("login", out v) && v != null) login = v.ToString().ToLowerInvariant();
-            if (!side.TryGetValue("of", out v)) return;
-            var arr = v as System.Collections.ArrayList;
-            if (arr == null) return;
-            foreach (var it in arr)
-            {
-                var c = it as System.Collections.Generic.Dictionary<string, object>;
-                if (c == null) continue;
-                string ch = Convert.ToString(c["c"]).Trim().ToLowerInvariant();
-                if (ch.Length == 0) continue;
-                list.Add(new Official
-                {
-                    Channel = ch, Name = Convert.ToString(c["n"]).Length > 0 ? Convert.ToString(c["n"]) : ch,
-                    Live = Convert.ToBoolean(c["v"]), Points = Convert.ToBoolean(c["a"]), Viewers = Convert.ToInt32(c["e"])
-                });
-            }
-        }
-
-        void SetLiveAuto(int a, bool on)
-        {
-            Cfg.LiveAuto[a] = on;
-            SaveSoon();
-            if (on)
-            {
-                if (streamInfo[a] == null)
-                    MessageBox.Show(this, "O Auto usa a lista de streamers oficiais que o jogo mostra para a " + Cfg.Names[a] +
-                        ".\nAssim que a conta estiver logada no jogo, as lives são preenchidas sozinhas (em até 30 s).", "PokeIdle Multi", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                if (!Cfg.LiveOn[a] && (LiveBlockReason(a, "twitch") == null || LiveBlockReason(a, "kick") == null)) Cfg.LiveOn[a] = true;
-                RunAuto(a);
-            }
-            UpdateLivesActive();
-        }
-
-        // Auto: mantém as lives da conta nos oficiais ao vivo com pontos. Lives que continuam valendo
-        // ficam onde estão; as vazias ou que pararam de valer recebem o próximo canal com mais espectadores,
-        // sem passar de 3 por plataforma e só nas plataformas vinculadas.
-        void RunAuto(int a)
-        {
-            var si = streamInfo[a];
-            if (!Cfg.LiveAuto[a] || si == null || (DateTime.Now - si.At).TotalMinutes > 5 || a >= Cfg.Count) return;
-            int n = Cfg.LiveSlots[a];
-            var ch = Cfg.LiveCh[a];
-            var cands = new System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<string>>();
-            var good = new System.Collections.Generic.HashSet<string>();
-            foreach (var p in new[] { "twitch", "kick" })
-            {
-                var l = new System.Collections.Generic.List<string>();
-                if (LiveBlockReason(a, p) == null)
-                    foreach (var o in OfficialsFor(a, p)) if (o.Live && o.Points) { l.Add(p + ":" + o.Channel); good.Add(p + ":" + o.Channel); }
-                cands[p] = l;
-            }
-            var used = new System.Collections.Generic.HashSet<string>();
-            int tw = 0, kk = 0;
-            var free = new System.Collections.Generic.List<int>();
-            for (int s = 0; s < n; s++)
-            {
-                var src = LiveSources.Parse(ch[s], "twitch");
-                if (src != null && good.Contains(ch[s]) && used.Add(ch[s]))
-                {
-                    if (src.P == "kick") kk++; else tw++;
-                }
-                else free.Add(s);
-            }
-            bool changed = false;
-            foreach (int s in free)
-            {
-                // a plataforma com menos lives primeiro (equilibra 3+2), respeitando o máximo de 3
-                string pick = null;
-                var order = tw <= kk ? new[] { "twitch", "kick" } : new[] { "kick", "twitch" };
-                foreach (var p in order)
-                {
-                    if ((p == "kick" ? kk : tw) >= Config.MaxPerPlatform) continue;
-                    foreach (var c in cands[p]) if (!used.Contains(c)) { pick = c; break; }
-                    if (pick != null) break;
-                }
-                if (pick == null) continue; // ninguém disponível: deixa como está
-                used.Add(pick);
-                if (pick.StartsWith("kick:")) kk++; else tw++;
-                if (ch[s] != pick) { ch[s] = pick; changed = true; lives[a * Config.MaxLives + s].SyncFromConfig(); }
-            }
-            if (changed)
-            {
-                SaveSoon();
-                UpdateLivesActive();
-                LogLine("auto conta" + (a + 1) + ": " + string.Join(", ", ch, 0, n));
-            }
-        }
-
-        static void LogLine(string msg)
-        {
-            string f = Environment.GetEnvironmentVariable("POKEIDLEMULTI_LOG");
-            if (!string.IsNullOrEmpty(f)) try { File.AppendAllText(f, DateTime.Now.ToString("HH:mm:ss") + " " + msg + Environment.NewLine); } catch { }
-        }
-
-        // Por que as lives de uma plataforma não podem abrir nesta conta (null = podem).
-        public string LiveBlockReason(int acc, string p)
-        {
-            if (acc >= Cfg.Count) return "Esta conta está desativada (⚙ Configurações → Contas abertas).";
-            if (p == null) return null;
-            string u = p == "kick" ? Cfg.KickUser[acc] : Cfg.TwitchUser[acc];
-            string n = LiveSources.Name(p);
-            if (u.Length == 0) return "A " + n + " desta conta não está vinculada.\nClique em \"Entrar na " + n + "\" acima.";
-            if (u != "?")
-                for (int b = 0; b < Cfg.Count; b++)
-                {
-                    if (b == acc) continue;
-                    string o = p == "kick" ? Cfg.KickUser[b] : Cfg.TwitchUser[b];
-                    if (string.Equals(o, u, StringComparison.OrdinalIgnoreCase))
-                        return "A " + n + " @" + u + " também está vinculada à " + Cfg.Names[b] + ".\nCada conta do jogo precisa de uma " + n + " própria.";
-                }
-            return null;
-        }
-
-        // Abre/fecha as lives: rodam enquanto a conta estiver com as lives ligadas, em qualquer aba
-        // e na bandeja (só a conta escolhida na aba Lives aparece; as outras rodam escondidas).
-        public void UpdateLivesActive()
-        {
-            if (lives[lives.Length - 1] == null) return;
-            for (int a = 0; a < 4; a++)
-            {
-                int tw = 0, kk = 0;
-                for (int s = 0; s < Config.MaxLives; s++)
-                {
-                    var lp = lives[a * Config.MaxLives + s];
-                    var src = LiveSources.Parse(Cfg.LiveCh[a][s], "twitch");
-                    bool want = env != null && a < Cfg.Count && Cfg.LiveOn[a] && s < Cfg.LiveSlots[a] && src != null && LiveBlockReason(a, src.P) == null;
-                    if (want && (src.P == "kick" ? ++kk : ++tw) > Config.MaxPerPlatform) want = false;
-                    if (want) { var ig = lp.LoadAsync(); }
-                    else if (lp.Loaded) lp.Unload();
-                    else lp.ShowIdle();
-                }
-            }
-            UpdateStatusText();
-            UpdateLiveBar();
-        }
-
-        void SelectLiveAcc(int a)
-        {
-            if (a >= Cfg.Count) return;
-            Cfg.LiveAcc = a;
-            Cfg.LiveFocus = -1;
-            SaveSoon();
-            LayoutLives();
-        }
-
-        void SetLiveSlots(int a, int n)
-        {
-            Cfg.LiveSlots[a] = Math.Max(0, Math.Min(Config.MaxLives, n));
-            if (Cfg.LiveFocus >= Cfg.LiveSlots[a]) Cfg.LiveFocus = -1;
-            SaveSoon();
-            LayoutLives();
-            UpdateLivesActive();
-        }
-
-        public void SetLivesOn(int a, bool on)
-        {
-            if (on && LiveBlockReason(a, "twitch") != null && LiveBlockReason(a, "kick") != null)
-            {
-                string r = LiveBlockReason(a, "twitch");
-                if (Cfg.TwitchUser[a].Length == 0 && Cfg.KickUser[a].Length == 0)
-                    r = "Vincule a Twitch e/ou a Kick da " + Cfg.Names[a] + " primeiro (botões \"Entrar na ...\" acima).\nCada conta do jogo usa as suas próprias contas da Twitch e da Kick.";
-                MessageBox.Show(this, r, "PokeIdle Multi", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-            Cfg.LiveOn[a] = on;
-            SaveSoon();
-            UpdateLivesActive();
-        }
-
-        async Task OpenLinkAsync(int a, string p)
-        {
-            using (var f = new LinkForm(this, a, p)) f.ShowDialog(this);
-            await RefreshLinksAsync(a, p);
-            // as lives abertas desta plataforma recarregam com o login novo
-            for (int s = 0; s < Config.MaxLives; s++)
-            {
-                var lp = lives[a * Config.MaxLives + s];
-                if (lp.Loaded && lp.Platform == p) lp.Unload();
-            }
-            UpdateLivesActive();
-            string r = LiveBlockReason(a, p);
-            if (r != null && (p == "kick" ? Cfg.KickUser[a] : Cfg.TwitchUser[a]).Length > 0)
-                MessageBox.Show(this, r, "PokeIdle Multi", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        }
-
-        async Task SignOutAsync(int a, string p)
-        {
-            string n = LiveSources.Name(p);
-            if (MessageBox.Show(this, "Sair da " + n + " na " + Cfg.Names[a] + "?\nAs lives da " + n + " desta conta param até você entrar de novo.",
-                "PokeIdle Multi", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-            for (int s = 0; s < Config.MaxLives; s++)
-            {
-                var lp = lives[a * Config.MaxLives + s];
-                if (lp.Loaded && lp.Platform == p) lp.Unload();
-            }
-            CoreWebView2Controller c = null;
-            try
-            {
-                c = await NewProbeAsync(a, p);
-                await c.CoreWebView2.Profile.ClearBrowsingDataAsync(); // o perfil é só desta conta + plataforma
-            }
-            catch (Exception ex) { Notify("Não foi possível sair da " + n, ex.Message, ToolTipIcon.Error); }
-            finally { if (c != null) c.Close(); }
-            if (p == "kick") Cfg.KickUser[a] = ""; else Cfg.TwitchUser[a] = "";
-            SaveSoon();
-            UpdateLivesActive();
-        }
-
-        async Task<CoreWebView2Controller> NewProbeAsync(int a, string p)
-        {
-            var e = await GetEnvAsync();
-            var opts = e.CreateCoreWebView2ControllerOptions();
-            opts.ProfileName = LiveSources.Profile(p, a);
-            var c = await e.CreateCoreWebView2ControllerAsync(Handle, opts);
-            c.IsVisible = false;
-            return c;
-        }
-
-        // Lê qual conta da Twitch/Kick está logada no perfil desta conta do jogo (sem abrir janela).
-        public async Task RefreshLinksAsync(int a, string only)
-        {
-            foreach (var p in new[] { "twitch", "kick" })
-            {
-                if (only != null && only != p) continue;
-                string u = await ProbeUserAsync(a, p);
-                if (u == null) continue; // erro: mantém o que estava
-                if (p == "kick") Cfg.KickUser[a] = u; else Cfg.TwitchUser[a] = u;
-            }
-            SaveSoon();
-            UpdateLivesActive();
-        }
-
-        async Task<string> ProbeUserAsync(int a, string p)
-        {
-            CoreWebView2Controller c = null;
-            try
-            {
-                c = await NewProbeAsync(a, p);
-                var cm = c.CoreWebView2.CookieManager;
-                if (p == "twitch")
-                {
-                    string login = "", auth = "";
-                    foreach (var k in await cm.GetCookiesAsync("https://www.twitch.tv"))
-                    {
-                        if (k.Name == "login") login = Uri.UnescapeDataString(k.Value);
-                        else if (k.Name == "auth-token") auth = k.Value;
-                    }
-                    return auth.Length > 0 && System.Text.RegularExpressions.Regex.IsMatch(login, "^[A-Za-z0-9_]{1,40}$") ? login.ToLowerInvariant() : (auth.Length > 0 ? "?" : "");
-                }
-                string token = "";
-                foreach (var k in await cm.GetCookiesAsync("https://kick.com"))
-                    if (k.Name == "session_token") token = k.Value;
-                if (token.Length == 0) return "";
-                // nome do usuário: pergunta à própria Kick, de dentro do site, com o login deste perfil
-                var done = new TaskCompletionSource<bool>();
-                c.CoreWebView2.NavigationCompleted += delegate { done.TrySetResult(true); };
-                c.CoreWebView2.Navigate("https://kick.com/robots.txt");
-                await Task.WhenAny(done.Task, Task.Delay(15000));
-                var js = new System.Web.Script.Serialization.JavaScriptSerializer();
-                string expr = "(async()=>{try{var r=await fetch('/api/v1/user',{headers:{Accept:'application/json',Authorization:'Bearer '+decodeURIComponent(" +
-                    js.Serialize(token) + ")},credentials:'include'});if(!r.ok)return '';var j=await r.json();return (j&&(j.username||(j.user&&j.user.username)))||'';}catch(e){return '';}})()";
-                string res = await c.CoreWebView2.CallDevToolsProtocolMethodAsync("Runtime.evaluate",
-                    js.Serialize(new System.Collections.Generic.Dictionary<string, object> { { "expression", expr }, { "awaitPromise", true }, { "returnByValue", true } }));
-                var m = System.Text.RegularExpressions.Regex.Match(res ?? "", "\"value\":\"([A-Za-z0-9_.-]{1,40})\"");
-                return m.Success ? m.Groups[1].Value.ToLowerInvariant() : "?";
-            }
-            catch (Exception ex)
-            {
-                string f = Environment.GetEnvironmentVariable("POKEIDLEMULTI_LOG");
-                if (!string.IsNullOrEmpty(f)) try { File.AppendAllText(f, "probe " + p + (a + 1) + ": " + ex.Message + Environment.NewLine); } catch { }
-                return null;
-            }
-            finally { if (c != null) c.Close(); }
-        }
-
-        public void RefreshLiveStatus() { UpdateStatusText(); }
-
-        // Link da Twitch/Kick clicado na página de uma conta: coloca o canal numa live dessa conta
-        // e mostra a aba Lives dela. Links que não são de canal (clipes, categorias...) vão para o navegador.
-        public void OpenLiveFromGame(int acc, string url)
-        {
-            var src = LiveSources.ParseChannelLink(url);
-            if (src == null)
-            {
-                try { System.Diagnostics.Process.Start(url); } catch { }
-                return;
-            }
-            string key = src.P + ":" + src.C;
-            var ch = Cfg.LiveCh[acc];
-            int slot = Array.IndexOf(ch, key);
-            if (slot < 0)
-            {
-                int n = Cfg.LiveSlots[acc], same = 0, lastSame = -1, free = -1;
-                for (int s = 0; s < n; s++)
-                {
-                    var o = LiveSources.Parse(ch[s], "twitch");
-                    if (o == null) { if (free < 0) free = s; continue; }
-                    if (o.P == src.P) { same++; lastSame = s; }
-                }
-                if (same >= Config.MaxPerPlatform) slot = lastSame;        // já tem 3 desta plataforma: troca a última
-                else if (free >= 0) slot = free;                            // live vazia
-                else if (n < Config.MaxLives) slot = n;                     // abre mais uma
-                else slot = lastSame >= 0 ? lastSame : Config.MaxLives - 1; // cheio: troca uma
-                ch[slot] = key;
-            }
-            if (slot >= Cfg.LiveSlots[acc]) Cfg.LiveSlots[acc] = slot + 1;
-            lives[acc * Config.MaxLives + slot].SyncFromConfig();
-            Cfg.LiveAcc = acc;
-            Cfg.LiveFocus = -1;
-            SaveSoon();
-            if (inTray) ShowFromTray();
-            if (Cfg.Tab != 1) ShowTab(1); else LayoutLives();
-            if (!Cfg.LiveOn[acc] && LiveBlockReason(acc, src.P) == null) SetLivesOn(acc, true);
-            else UpdateLivesActive();
-            LayoutLives();
-            string f = Environment.GetEnvironmentVariable("POKEIDLEMULTI_LOG");
-            if (!string.IsNullOrEmpty(f)) try { File.AppendAllText(f, "link do jogo (conta" + (acc + 1) + "): " + url + " -> live" + (slot + 1) + " " + key + Environment.NewLine); } catch { }
-        }
-
-        public void SetLiveAudio(int i)
-        {
-            Cfg.LiveAudio = i;
-            SaveSoon();
-            foreach (var l in lives) l.ApplyAudio();
-            UpdateStatusText();
-        }
-
-        public void ToggleLiveFocus(int i) { SetLiveFocus(Cfg.LiveFocus == i ? -1 : i); }
-
-        void SetLiveFocus(int i)
-        {
-            Cfg.LiveFocus = i;
-            SaveSoon();
-            LayoutLives();
         }
 
         void UpdateHidden()
         {
             int f = Cfg.Focus;
-            for (int k = 0; k < Cfg.Count; k++) panes[k].SetHiddenState(inTray || Cfg.Tab == 1 || (f >= 0 && f != k));
-            UpdateLivesActive();
+            for (int k = 0; k < Cfg.Count; k++) panes[k].SetHiddenState(inTray || (f >= 0 && f != k));
         }
 
         public bool HandleHotkey(Keys keyData)
         {
-            if (keyData >= (Keys.Control | Keys.D1) && keyData <= (Keys.Control | Keys.D5))
+            if (keyData >= (Keys.Control | Keys.D1) && keyData <= (Keys.Control | Keys.D4))
             {
                 int i = (int)(keyData & Keys.KeyCode) - (int)Keys.D1;
-                if (Cfg.Tab == 1) { if (i < Cfg.LiveSlots[Cfg.LiveAcc]) ToggleLiveFocus(i); }
-                else if (i < Cfg.Count) ToggleFocus(i);
+                if (i < Cfg.Count) ToggleFocus(i);
                 return true;
             }
-            if (keyData == (Keys.Control | Keys.D0)) { if (Cfg.Tab == 1) SetLiveFocus(-1); else SetFocus(-1); return true; }
-            if (keyData == (Keys.Control | Keys.Tab)) { ShowTab(Cfg.Tab == 1 ? 0 : 1); return true; }
+            if (keyData == (Keys.Control | Keys.D0)) { SetFocus(-1); return true; }
             if (keyData == (Keys.Control | Keys.M)) { ToggleMuteAll(); return true; }
             return false;
         }
