@@ -18,7 +18,7 @@ namespace PokeIdleMulti
     static class Program
     {
         public const string DefaultUrl = "https://pokeidle.io/app";
-        public const string Version = "1.5.0";
+        public const string Version = "1.5.1";
         public static int ShowMsg;
 
         [STAThread]
@@ -496,6 +496,8 @@ namespace PokeIdleMulti
         public bool Muted = true; // som de todas as contas; não é salvo: o app sempre abre mudo
         public bool[] ViewOff = { false, false, false, false }; // visualização desligada (página segue rodando)
         public int[] Zoom = { 100, 100, 100, 100 }; // zoom de cada conta em % (Ctrl+scroll)
+        public const string DefaultOffText = "Breno Silva"; // texto da imagem que vem com o app
+        public bool OffImage = true; // imagem de fundo nas contas com a visualização desligada
         public string OffText = ""; // texto sob a imagem de fundo das contas desligadas (fundo.jpg na pasta de dados)
         public string Pricer = ""; // posição do pop-up do precificador: x,y,largura,altura
         public int RenderScale = 100; // resolução interna das contas, em % (100, 75, 50)
@@ -551,6 +553,7 @@ namespace PokeIdleMulti
                     else if (k == "window") c.Window = v;
                     else if (k == "pricer") c.Pricer = v;
                     else if (k == "offtext") c.OffText = v;
+                    else if (k == "offimage") c.OffImage = v != "0";
                     else if (k.Length >= 5 && "0123".IndexOf(k[k.Length - 1]) >= 0)
                     {
                         int i = k[k.Length - 1] - '0';
@@ -592,6 +595,7 @@ namespace PokeIdleMulti
                 sb.AppendLine("window=" + Window);
                 sb.AppendLine("pricer=" + Pricer);
                 sb.AppendLine("offtext=" + OffText);
+                sb.AppendLine("offimage=" + (OffImage ? "1" : "0"));
                 for (int i = 0; i < 4; i++)
                 {
                     sb.AppendLine("name" + i + "=" + Names[i]);
@@ -892,7 +896,7 @@ namespace PokeIdleMulti
             var g = e.Graphics;
             var o = stage.PointToClient(PointToScreen(Point.Empty)); // onde este pedaço fica na janela
             int W = stage.ClientSize.Width, H = stage.ClientSize.Height;
-            string text = main.Cfg.OffText;
+            string text = main.OffCaption;
             float px = Math.Max(12f, img.Height * 0.09f);
             int th = text.Length > 0 ? (int)(px * 1.5f) : 0, y = (H - img.Height - th) / 2 - o.Y;
             g.DrawImage(img, new Rectangle((W - img.Width) / 2 - o.X, y, img.Width, img.Height));
@@ -1650,14 +1654,16 @@ namespace PokeIdleMulti
         readonly Panel stage;
         public Control Stage { get { return stage; } }
 
-        // Imagem opcional do usuário (fundo.jpg/png na pasta de dados), já no tamanho e na opacidade de uso.
+        // Imagem do usuário (fundo.jpg/png na pasta de dados) ou, sem ela, a que vem com o app; já no tamanho e na opacidade de uso.
         // Fica na memória só enquanto alguma conta está com a visualização desligada.
         const float OffOpacity = 0.22f;
         Bitmap offImage;
+        public string OffCaption = "";
         Size offFor;
 
         public Bitmap OffImage(Size area)
         {
+            if (!Cfg.OffImage) return null;
             if (offFor == area) return offImage;
             offFor = area;
             if (offImage != null) { offImage.Dispose(); offImage = null; }
@@ -1665,6 +1671,9 @@ namespace PokeIdleMulti
             {
                 string f = Path.Combine(Config.AppDir, "fundo.jpg");
                 if (!File.Exists(f)) f = Path.Combine(Config.AppDir, "fundo.png");
+                bool own = File.Exists(f);
+                if (!own) f = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "fundo.jpg");
+                OffCaption = Cfg.OffText.Length > 0 || own ? Cfg.OffText : Config.DefaultOffText;
                 if (!File.Exists(f) || area.Width < 50 || area.Height < 50) return null;
                 using (var src = Image.FromFile(f))
                 {
@@ -2089,6 +2098,9 @@ namespace PokeIdleMulti
             foreach (var p in Active) if (Cfg.Zoom[p.Index] != 100) zoomed = true;
             items.Add(new ToolStripMenuItem("Voltar o zoom de todas a 100%", null, delegate { foreach (var p in Active) p.SetZoom(100); })
                 { Enabled = zoomed, ToolTipText = "Ctrl+scroll sobre uma conta muda o zoom dela." });
+            AddCheck(items, "Imagem nas contas desligadas", Cfg.OffImage,
+                "Mostra a imagem de fundo nas contas com a visualização desligada.\nPara usar outra, coloque um fundo.jpg em %LOCALAPPDATA%\\PokeIdleMulti.",
+                delegate(bool on) { Cfg.OffImage = on; foreach (var p in Active) p.RefreshOff(); SaveSoon(); });
             AddCheck(items, "Menos animações", Cfg.ReduceMotion,
                 "Liga o \"reduzir movimento\" do próprio site: corta partículas e brilhos decorativos.",
                 delegate(bool on) { Cfg.ReduceMotion = on; foreach (var p in Active) p.ApplyMotion(); SaveSoon(); });

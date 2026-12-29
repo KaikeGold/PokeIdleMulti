@@ -28,6 +28,8 @@ Copy-Item "$pkg\runtimes\win-x64\native\WebView2Loader.dll"     $out -Force
   "$root\src\Program.cs"
 if ($LASTEXITCODE -ne 0) { throw "Falha na compilacao" }
 
+Copy-Item "$root\assets\fundo.jpg" $out -Force
+
 # extensão /hunt (descompactada) ao lado do exe
 $ext = Join-Path $out 'extensions\hunt'
 if (Test-Path $ext) { Remove-Item -Recurse -Force -LiteralPath $ext }

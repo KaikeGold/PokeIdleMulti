@@ -12,7 +12,7 @@ App leve para Windows que roda até 4 contas do [PokeIdle](https://pokeidle.io/a
 - Tela adaptativa: o jogo preenche todo o espaço da conta, inclusive em ultrawide (21:9, 32:9), com pelo menos 1920x1080 de layout; dá para voltar ao 16:9 fixo em ⚙ Configurações
 - Zoom por conta com Ctrl+scroll (50% a 300%), lembrado ao reabrir; ⚙ Configurações volta todas a 100%
 - Botão **$**: abre o [precificador de Pokémon](https://briaoale.github.io/tools/precificador-pokemon/) numa janela pop-up por cima do app
-- Imagem opcional nas contas com a visualização desligada: `fundo.jpg` (ou `.png`) em `%LOCALAPPDATA%\PokeIdleMulti`, com o texto da linha `offtext=` do `config.ini`; na grade ela vira um mosaico
+- Imagem de fundo nas contas com a visualização desligada; na grade ela vira um mosaico. Para usar outra, coloque um `fundo.jpg` (ou `.png`) em `%LOCALAPPDATA%\PokeIdleMulti`, com o texto na linha `offtext=` do `config.ini`; ⚙ Configurações desliga
 - Voltar/avançar, e cada conta reabre na mesma página e rolagem
 - Som único para todas as contas: o app sempre abre mudo; 🔇 ou Ctrl+M liga e desliga
 - Resolução interna reduzida (75/50/35%) para economizar GPU, mantendo o layout
