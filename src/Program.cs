@@ -18,7 +18,7 @@ namespace PokeIdleMulti
     static class Program
     {
         public const string DefaultUrl = "https://pokeidle.io/app";
-        public const string Version = "1.4.0";
+        public const string Version = "1.5.0";
         public static int ShowMsg;
 
         [STAThread]
@@ -74,6 +74,34 @@ namespace PokeIdleMulti
             IntPtr h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
             if (h == IntPtr.Zero) return;
             try { EmptyWorkingSet(h); } finally { CloseHandle(h); }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct MemCounters // PROCESS_MEMORY_COUNTERS_EX2
+        {
+            public uint cb, PageFaultCount;
+            public UIntPtr PeakWorkingSet, WorkingSet, QuotaPeakPaged, QuotaPaged, QuotaPeakNonPaged, QuotaNonPaged,
+                Pagefile, PeakPagefile, PrivateUsage, PrivateWorkingSet;
+            public ulong SharedCommit;
+        }
+        [DllImport("psapi.dll")] static extern bool GetProcessMemoryInfo(IntPtr h, ref MemCounters c, uint cb);
+
+        // RAM privada em uso (a do Gerenciador de Tarefas), em bytes. Em Windows antigo, sem esse dado, usa a RAM
+        // total do processo, que conta também a parte compartilhada.
+        public static long PrivateRam(int pid)
+        {
+            IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (h == IntPtr.Zero) return 0;
+            try
+            {
+                var c = new MemCounters();
+                uint full = (uint)Marshal.SizeOf(typeof(MemCounters)), old = (uint)Marshal.OffsetOf(typeof(MemCounters), "PrivateWorkingSet");
+                c.cb = full;
+                if (GetProcessMemoryInfo(h, ref c, full)) return (long)c.PrivateWorkingSet.ToUInt64();
+                c.cb = old;
+                return GetProcessMemoryInfo(h, ref c, old) ? (long)c.WorkingSet.ToUInt64() : 0;
+            }
+            finally { CloseHandle(h); }
         }
         public const int GWL_EXSTYLE = -20, WS_EX_TOOLWINDOW = 0x80, WS_EX_APPWINDOW = 0x40000;
 
@@ -467,6 +495,9 @@ namespace PokeIdleMulti
         public string[] Scrolls = { "", "", "", "" };    // "x,y" da última rolagem
         public bool Muted = true; // som de todas as contas; não é salvo: o app sempre abre mudo
         public bool[] ViewOff = { false, false, false, false }; // visualização desligada (página segue rodando)
+        public int[] Zoom = { 100, 100, 100, 100 }; // zoom de cada conta em % (Ctrl+scroll)
+        public string OffText = ""; // texto sob a imagem de fundo das contas desligadas (fundo.jpg na pasta de dados)
+        public string Pricer = ""; // posição do pop-up do precificador: x,y,largura,altura
         public int RenderScale = 100; // resolução interna das contas, em % (100, 75, 50)
         public bool Adaptive = true;  // a página ocupa o painel todo (ultrawide); desligado = 16:9 com barras pretas
         public int Focus = -1; // conta maximizada; -1 = nenhuma
@@ -518,6 +549,8 @@ namespace PokeIdleMulti
                     else if (k == "fps") { int.TryParse(v, out c.Fps); if (c.Fps < 5 || c.Fps > 240) c.Fps = 30; }
                     else if (k == "traytip") c.TrayTipShown = v == "1";
                     else if (k == "window") c.Window = v;
+                    else if (k == "pricer") c.Pricer = v;
+                    else if (k == "offtext") c.OffText = v;
                     else if (k.Length >= 5 && "0123".IndexOf(k[k.Length - 1]) >= 0)
                     {
                         int i = k[k.Length - 1] - '0';
@@ -525,6 +558,7 @@ namespace PokeIdleMulti
                         if (kind == "name") c.Names[i] = v;
                         else if (kind == "viewoff") c.ViewOff[i] = v == "1";
                         else if (kind == "page") c.Pages[i] = v;
+                        else if (kind == "zoom") { int zp; if (int.TryParse(v, out zp)) c.Zoom[i] = Math.Max(Pane.ZoomMin, Math.Min(Pane.ZoomMax, zp)); }
                         else if (kind == "scroll") c.Scrolls[i] = v;
                     }
                 }
@@ -556,11 +590,14 @@ namespace PokeIdleMulti
                 sb.AppendLine("adaptive=" + (Adaptive ? "1" : "0"));
                 sb.AppendLine("traytip=" + (TrayTipShown ? "1" : "0"));
                 sb.AppendLine("window=" + Window);
+                sb.AppendLine("pricer=" + Pricer);
+                sb.AppendLine("offtext=" + OffText);
                 for (int i = 0; i < 4; i++)
                 {
                     sb.AppendLine("name" + i + "=" + Names[i]);
                     sb.AppendLine("viewoff" + i + "=" + (ViewOff[i] ? "1" : "0"));
                     sb.AppendLine("page" + i + "=" + Pages[i]);
+                    sb.AppendLine("zoom" + i + "=" + Zoom[i]);
                     sb.AppendLine("scroll" + i + "=" + Scrolls[i]);
                 }
                 string tmp = FilePath + ".tmp";
@@ -633,8 +670,13 @@ namespace PokeIdleMulti
 
         public event EventHandler ZoomFactorChanged;
 
-        public WebHost(double scale)
+        readonly bool compose;
+
+        // O WebView2 recusa (0x8007139F) uma página em janela própria enquanto as contas usam DirectComposition;
+        // "compose" força a composição mesmo em escala 1, para o pop-up seguir o modo das contas.
+        public WebHost(double scale, bool compose = false)
         {
+            this.compose = compose || scale < 0.99;
             RenderScale = scale >= 0.99 ? 1 : Math.Max(0.25, scale);
             SetStyle(ControlStyles.Opaque | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.Selectable, true);
             BackColor = Color.Black;
@@ -655,7 +697,7 @@ namespace PokeIdleMulti
         public async Task EnsureCoreWebView2Async(CoreWebView2Environment env, CoreWebView2ControllerOptions opts)
         {
             if (ctl != null) return;
-            if (RenderScale >= 1)
+            if (!compose)
                 ctl = await env.CreateCoreWebView2ControllerAsync(Handle, opts);
             else
             {
@@ -731,7 +773,10 @@ namespace PokeIdleMulti
         void OnAccelerator(object s, CoreWebView2AcceleratorKeyPressedEventArgs e)
         {
             if (e.KeyEventKind != CoreWebView2KeyEventKind.KeyDown && e.KeyEventKind != CoreWebView2KeyEventKind.SystemKeyDown) return;
-            var f = FindForm() as MainForm;
+            var form = FindForm();
+            var f = form as MainForm;
+            // no pop-up só o INSERT é do app; o resto é da página
+            if (f == null && form is ToolPopup && e.VirtualKey == (uint)Keys.Insert && ModifierKeys == Keys.None) f = form.Owner as MainForm;
             if (f != null && f.HandleHotkey((Keys)e.VirtualKey | ModifierKeys)) e.Handled = true;
         }
 
@@ -741,6 +786,7 @@ namespace PokeIdleMulti
             base.OnVisibleChanged(e);
             if (ctl != null) try { ctl.IsVisible = Visible; } catch { }
         }
+        public void SetPageVisible(bool on) { if (ctl != null) try { ctl.IsVisible = on; } catch { } }
         protected override void OnGotFocus(EventArgs e)
         {
             base.OnGotFocus(e);
@@ -831,6 +877,127 @@ namespace PokeIdleMulti
         }
     }
 
+    // Tela de uma conta com a visualização desligada. Com a imagem de fundo, cada conta mostra o seu pedaço de
+    // uma única figura centralizada na janela: na grade, as contas formam um mosaico.
+    class OffLabel : Label
+    {
+        readonly MainForm main;
+        public OffLabel(MainForm main) { this.main = main; ResizeRedraw = true; DoubleBuffered = true; }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var stage = main.Stage;
+            var img = main.OffImage(stage.ClientSize);
+            if (img == null) { base.OnPaint(e); return; }
+            var g = e.Graphics;
+            var o = stage.PointToClient(PointToScreen(Point.Empty)); // onde este pedaço fica na janela
+            int W = stage.ClientSize.Width, H = stage.ClientSize.Height;
+            string text = main.Cfg.OffText;
+            float px = Math.Max(12f, img.Height * 0.09f);
+            int th = text.Length > 0 ? (int)(px * 1.5f) : 0, y = (H - img.Height - th) / 2 - o.Y;
+            g.DrawImage(img, new Rectangle((W - img.Width) / 2 - o.X, y, img.Width, img.Height));
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+            using (var f = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+            {
+                if (th > 0)
+                    using (var font = new Font("Segoe UI", px, FontStyle.Bold, GraphicsUnit.Pixel))
+                    using (var b = new SolidBrush(Color.FromArgb(100, 255, 255, 255)))
+                        g.DrawString(text, font, b, new RectangleF(-o.X, y + img.Height, W, th), f);
+                // o aviso vai para a borda de fora, longe da figura
+                bool low = o.Y + Height / 2 > H / 2 + 20;
+                using (var b = new SolidBrush(ForeColor))
+                    g.DrawString(Text.Split('\n')[0].Trim() + " · clique para ligar", Font, b, new RectangleF(0, low ? Height - 30 : 6, Width, 24), f);
+            }
+        }
+    }
+
+    // Janela pop-up com um site de apoio (o precificador). Fica sempre por cima do app, some junto com ele na
+    // bandeja e, ao ser fechada, encerra a página. Usa um perfil próprio, separado das contas.
+    class ToolPopup : Form
+    {
+        readonly MainForm main;
+        readonly string url;
+        readonly WebHost web;
+
+        public ToolPopup(MainForm main, string title, string url)
+        {
+            this.main = main;
+            this.url = url;
+            web = new WebHost(1, main.Cfg.RenderScale < 99);
+            Text = title;
+            Icon = main.Icon;
+            ShowInTaskbar = false;
+            MinimizeBox = false;
+            MinimumSize = new Size(360, 300);
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Color.Black;
+            Bounds = StartBounds();
+            web.Dock = DockStyle.Fill;
+            Controls.Add(web);
+            Move += delegate { Track(); };
+            Resize += delegate { Track(); };
+            // esconder a janela não avisa os controles de dentro: sem isto a página seguiria desenhando na bandeja
+            VisibleChanged += delegate { web.SetPageVisible(Visible); };
+            Shown += async delegate { await InitAsync(); };
+        }
+
+        Rectangle StartBounds()
+        {
+            var p = main.Cfg.Pricer.Split(',');
+            int x, y, w, h;
+            if (p.Length == 4 && int.TryParse(p[0], out x) && int.TryParse(p[1], out y) && int.TryParse(p[2], out w) && int.TryParse(p[3], out h))
+            {
+                var r = new Rectangle(x, y, w, h);
+                foreach (var s in Screen.AllScreens)
+                    if (s.WorkingArea.IntersectsWith(new Rectangle(x + 40, y, Math.Max(1, w - 80), 30))) return r; // a barra de título está ao alcance
+            }
+            var a = Screen.FromControl(main).WorkingArea;
+            int W = Math.Min(1100, a.Width - 40), H = Math.Min(800, a.Height - 40);
+            return new Rectangle(a.X + (a.Width - W) / 2, a.Y + (a.Height - H) / 2, W, H);
+        }
+
+        void Track()
+        {
+            if (!Visible || WindowState != FormWindowState.Normal) return;
+            main.Cfg.Pricer = Left + "," + Top + "," + Width + "," + Height;
+            main.SaveSoon();
+        }
+
+        async Task InitAsync()
+        {
+            try
+            {
+                var env = await main.GetEnvAsync();
+                if (IsDisposed) return;
+                var opts = env.CreateCoreWebView2ControllerOptions();
+                opts.ProfileName = "precificador";
+                await web.EnsureCoreWebView2Async(env, opts);
+                var core = web.CoreWebView2;
+                if (core == null) return; // fechada enquanto abria
+                core.Settings.IsStatusBarEnabled = false;
+                core.NewWindowRequested += delegate(object o, CoreWebView2NewWindowRequestedEventArgs e)
+                {
+                    // links que abririam outra janela vão para o navegador padrão
+                    e.Handled = true;
+                    if (e.IsUserInitiated && (e.Uri.StartsWith("https://") || e.Uri.StartsWith("http://")))
+                        try { System.Diagnostics.Process.Start(e.Uri); } catch { }
+                };
+                core.ProcessFailed += delegate(object o, CoreWebView2ProcessFailedEventArgs e)
+                {
+                    if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited || e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited)
+                        main.BeginInvoke((Action)Close);
+                };
+                core.Navigate(url);
+            }
+            catch (Exception ex)
+            {
+                if (IsDisposed) return;
+                MessageBox.Show(this, "Não foi possível abrir a página:\n" + ex.Message, "PokeIdle Multi", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Close();
+            }
+        }
+    }
+
     class Pane : Panel
     {
         // Resolução virtual que cada conta "enxerga", independente do tamanho do painel.
@@ -866,8 +1033,13 @@ namespace PokeIdleMulti
             finally { fpsBusy = false; }
         }
 
-        public void SetFpsText(string t) { if (fpsLabel.Text != t) fpsLabel.Text = t; }
-        readonly Label offLabel;
+        DateTime zoomTextUntil = DateTime.MinValue; // logo após o Ctrl+scroll o contador mostra o zoom
+        public void SetFpsText(string t)
+        {
+            if (DateTime.Now < zoomTextUntil) return;
+            if (fpsLabel.Text != t) fpsLabel.Text = t;
+        }
+        readonly OffLabel offLabel;
         bool lastHidden;
         readonly MainForm owner;
         bool restoredScroll;
@@ -909,7 +1081,7 @@ namespace PokeIdleMulti
                 AutoSize = false, Width = 58, Height = 18, TextAlign = ContentAlignment.MiddleLeft, Text = "",
                 ForeColor = Color.FromArgb(140, 200, 140), Font = new Font("Consolas", 9f), Margin = new Padding(6, 1, 0, 0)
             };
-            owner.Tips.SetToolTip(fpsLabel, "Quadros por segundo que o jogo está desenhando nesta conta");
+            owner.Tips.SetToolTip(fpsLabel, "Quadros por segundo que o jogo está desenhando nesta conta.\nCtrl+scroll sobre o jogo muda o zoom da conta.");
             header.Controls.Add(fpsLabel);
             header.MouseUp += PickOnShift;
             fpsLabel.MouseUp += PickOnShift;
@@ -918,7 +1090,7 @@ namespace PokeIdleMulti
             view = new Panel { Dock = DockStyle.Fill, BackColor = Color.Black };
             Web = NewHost();
             view.Controls.Add(Web);
-            offLabel = new Label
+            offLabel = new OffLabel(owner)
             {
                 Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, Visible = false,
                 ForeColor = Color.FromArgb(150, 150, 160), BackColor = Color.FromArgb(18, 19, 23),
@@ -960,12 +1132,51 @@ namespace PokeIdleMulti
             ApplyScale();
         }
 
+        // Zoom que faz a página caber (100%), antes do zoom escolhido com Ctrl+scroll.
+        double BaseZoom()
+        {
+            return Math.Min((double)Web.Width / VirtualW, (double)Web.Height / VirtualH) / (DeviceDpi / 96.0);
+        }
+
+        public const int ZoomMin = 50, ZoomMax = 300;
+        const double MinFactor = 0.25; // o WebView2 não aceita menos que isso
+
+        // Ctrl+scroll: 10% por passo, guardado por conta.
+        void StepZoom(int dir)
+        {
+            if (Web.CoreWebView2 == null || Web.Width < 16 || Web.Height < 9) return;
+            int cur = owner.Cfg.Zoom[Index];
+            // numa conta muito pequena o mínimo do WebView2 chega antes: parte do que está de fato na tela
+            int floor = Math.Max(ZoomMin, (int)Math.Ceiling(100 * MinFactor / BaseZoom()));
+            if (dir < 0 && cur <= floor) { ShowZoom(cur); return; }
+            SetZoom(Math.Max(floor, Math.Min(ZoomMax, (dir > 0 ? Math.Max(cur, floor) / 10 : (cur + 9) / 10) * 10 + dir * 10)));
+        }
+
+        public void SetZoom(int pct)
+        {
+            owner.Cfg.Zoom[Index] = Math.Max(ZoomMin, Math.Min(ZoomMax, pct));
+            ApplyScale();
+            ShowZoom(owner.Cfg.Zoom[Index]);
+            owner.SaveSoon();
+        }
+
+        void ShowZoom(int pct)
+        {
+            fpsLabel.Text = "🔍" + pct + "%";
+            zoomTextUntil = DateTime.Now.AddSeconds(1.5);
+        }
+
+        // Ctrl+scroll chega à página, que é outro processo: o script avisa o app e o jogo não recebe o evento.
+        const string ZoomJs =
+            "(function(){if(window!==window.top)return;var last=0;" +
+            "window.addEventListener('wheel',function(e){if(!e.ctrlKey)return;e.preventDefault();e.stopImmediatePropagation();" +
+            "var n=performance.now();if(!e.deltaY||n-last<40)return;last=n;" +
+            "window.chrome.webview.postMessage(e.deltaY<0?'pim-zoom+':'pim-zoom-');},{capture:true,passive:false});})();";
+
         void ApplyScale()
         {
             if (Web.CoreWebView2 == null || Web.Width < 16 || Web.Height < 9) return;
-            double dpi = DeviceDpi / 96.0;
-            double s = Math.Min((double)Web.Width / VirtualW, (double)Web.Height / VirtualH);
-            double z = Math.Max(0.25, s / dpi); // a redução da resolução é feita pela RasterizationScale
+            double z = Math.Max(MinFactor, BaseZoom() * owner.Cfg.Zoom[Index] / 100.0); // a redução da resolução é feita pela RasterizationScale
             if (Math.Abs(Web.ZoomFactor - z) > 0.0005) Web.ZoomFactor = z;
         }
 
@@ -985,7 +1196,7 @@ namespace PokeIdleMulti
             await owner.EnsureExtensionsAsync(this, core.Profile);
             var s = core.Settings;
             s.IsStatusBarEnabled = false;
-            s.IsZoomControlEnabled = false;      // escala fixa: Ctrl+roda/Ctrl+/- não mudam
+            s.IsZoomControlEnabled = false;      // o Ctrl+scroll é tratado pelo app (ZoomJs), por cima da escala que faz a página caber
             s.IsPinchZoomEnabled = false;
             s.AreBrowserAcceleratorKeysEnabled = true;
             s.IsGeneralAutofillEnabled = false;
@@ -993,10 +1204,13 @@ namespace PokeIdleMulti
             ApplyMute();
             await core.AddScriptToExecuteOnDocumentCreatedAsync(FpsLimiterJs);
             await core.AddScriptToExecuteOnDocumentCreatedAsync(PickJs);
+            await core.AddScriptToExecuteOnDocumentCreatedAsync(ZoomJs);
             core.WebMessageReceived += delegate(object o, CoreWebView2WebMessageReceivedEventArgs e)
             {
                 string m; try { m = e.TryGetWebMessageAsString(); } catch { return; }
                 if (m == "pim-pick") BeginInvoke((Action)delegate { TryPick(); }); // fora do evento: o layout muda
+                else if (m == "pim-zoom+") StepZoom(1);
+                else if (m == "pim-zoom-") StepZoom(-1);
             };
             core.DOMContentLoaded += delegate { ApplyFps(); ApplyPick(); };
             ApplyMotion();
@@ -1129,6 +1343,8 @@ namespace PokeIdleMulti
             Log("mudo = " + Web.CoreWebView2.IsMuted);
         }
 
+        public void RefreshOff() { if (offLabel.Visible) offLabel.Invalidate(); }
+
         public void ToggleView() { SetViewOff(!owner.Cfg.ViewOff[Index]); }
 
         public void SetViewOff(bool off)
@@ -1136,6 +1352,7 @@ namespace PokeIdleMulti
             owner.Cfg.ViewOff[Index] = off;
             UpdateViewBtn();
             SetHiddenState(lastHidden);
+            owner.ReleaseOffImage();
             owner.SaveSoon();
         }
 
@@ -1431,6 +1648,50 @@ namespace PokeIdleMulti
         public readonly ToolTip Tips = new ToolTip();
         readonly Pane[] panes = new Pane[4];
         readonly Panel stage;
+        public Control Stage { get { return stage; } }
+
+        // Imagem opcional do usuário (fundo.jpg/png na pasta de dados), já no tamanho e na opacidade de uso.
+        // Fica na memória só enquanto alguma conta está com a visualização desligada.
+        const float OffOpacity = 0.22f;
+        Bitmap offImage;
+        Size offFor;
+
+        public Bitmap OffImage(Size area)
+        {
+            if (offFor == area) return offImage;
+            offFor = area;
+            if (offImage != null) { offImage.Dispose(); offImage = null; }
+            try
+            {
+                string f = Path.Combine(Config.AppDir, "fundo.jpg");
+                if (!File.Exists(f)) f = Path.Combine(Config.AppDir, "fundo.png");
+                if (!File.Exists(f) || area.Width < 50 || area.Height < 50) return null;
+                using (var src = Image.FromFile(f))
+                {
+                    double s = Math.Min(area.Height * 0.62 / src.Height, area.Width * 0.8 / src.Width);
+                    int w = Math.Max(1, (int)(src.Width * s)), h = Math.Max(1, (int)(src.Height * s));
+                    var b = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                    using (var g = Graphics.FromImage(b))
+                    using (var at = new System.Drawing.Imaging.ImageAttributes())
+                    {
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        at.SetColorMatrix(new System.Drawing.Imaging.ColorMatrix { Matrix33 = OffOpacity });
+                        g.DrawImage(src, new Rectangle(0, 0, w, h), 0, 0, src.Width, src.Height, GraphicsUnit.Pixel, at);
+                    }
+                    offImage = b;
+                }
+            }
+            catch { }
+            return offImage;
+        }
+
+        public void ReleaseOffImage()
+        {
+            for (int k = 0; k < Cfg.Count; k++) if (Cfg.ViewOff[k]) return;
+            if (offImage != null) offImage.Dispose();
+            offImage = null;
+            offFor = Size.Empty;
+        }
         readonly ContextMenuStrip settingsMenu;
         readonly Button viewModeBtn, updateBtn;
         readonly Button[] tabBtns = new Button[4];
@@ -1483,6 +1744,9 @@ namespace PokeIdleMulti
                 Tips.SetToolTip(tabBtns[i], "Abrir esta conta (Ctrl+" + (i + 1) + "; Ctrl+Tab passa para a próxima)");
                 top.Controls.Add(tabBtns[i]);
             }
+            var pricerBtn = TopBtn("$", delegate { TogglePricer(); });
+            Tips.SetToolTip(pricerBtn, "Abrir / fechar o precificador de Pokémon numa janela por cima do app.");
+            top.Controls.Add(pricerBtn);
             var allViewBtn = TopBtn("👁", delegate
             {
                 bool anyOn = false;
@@ -1537,7 +1801,7 @@ namespace PokeIdleMulti
             tray.MouseClick += delegate(object o, MouseEventArgs e) { if (e.Button == MouseButtons.Left) ToggleTray(); };
 
             saveTimer.Tick += delegate { saveTimer.Stop(); Cfg.Save(); };
-            memTimer.Tick += delegate { MaybeTrimMemory(); };
+            memTimer.Tick += delegate { MaybeTrimMemory(); MaybeTrimPricer(); };
             memTimer.Start();
             // contador de FPS: só com a janela aberta (na bandeja não lê nada, para não acordar as contas)
             fpsTimer.Tick += delegate
@@ -1688,6 +1952,56 @@ namespace PokeIdleMulti
             }
         }
 
+        // ---------- precificador ----------
+        const string PricerUrl = "https://briaoale.github.io/tools/precificador-pokemon/";
+        ToolPopup pricer;
+
+        void TogglePricer()
+        {
+            if (pricer != null) { pricer.Close(); return; }
+            pricer = new ToolPopup(this, "Precificador de Pokémon", PricerUrl);
+            pricer.FormClosed += delegate { pricer = null; pricerTrimAt = DateTime.Now.AddSeconds(PricerTrimDelay); };
+            pricerTrimAt = DateTime.MaxValue; // reaberto: cancela a limpeza marcada
+            pricer.Show(this);
+        }
+
+        // Fechar o pop-up encerra a página dele, mas uns 55 MB ficam nos processos compartilhados (quase tudo no
+        // gráfico). Encerrar esse processo derrubaria o desenho das contas; então, 10 min depois, só tira da RAM o
+        // que está parado neles. As páginas das contas não são tocadas.
+        DateTime pricerTrimAt = DateTime.MaxValue;
+        static int PricerTrimDelay
+        {
+            get
+            {
+                int s;
+                return int.TryParse(Environment.GetEnvironmentVariable("POKEIDLEMULTI_PRICER_TRIM"), out s) ? s : 600; // variável só para testes
+            }
+        }
+
+        void MaybeTrimPricer()
+        {
+            if (DateTime.Now < pricerTrimAt) return;
+            pricerTrimAt = DateTime.MaxValue;
+            var ids = new System.Collections.Generic.List<int>();
+            try
+            {
+                if (env != null && !envDead)
+                    foreach (var pi in env.GetProcessInfos())
+                        if (pi.Kind == CoreWebView2ProcessKind.Gpu || pi.Kind == CoreWebView2ProcessKind.Browser) ids.Add(pi.ProcessId);
+            }
+            catch { }
+            GC.Collect();
+            ids.Add(System.Diagnostics.Process.GetCurrentProcess().Id);
+            LogTest("limpeza do precificador");
+            Task.Run(delegate { foreach (int id in ids) { try { Native.TrimWorkingSet(id); } catch { } } });
+        }
+
+        static void LogTest(string text)
+        {
+            string log = Environment.GetEnvironmentVariable("POKEIDLEMULTI_LOG"); // só para testes
+            if (!string.IsNullOrEmpty(log)) try { File.AppendAllText(log, DateTime.Now.ToString("HH:mm:ss") + " " + text + Environment.NewLine); } catch { }
+        }
+
         // ---------- avisos ----------
         bool balloonIsUpdate;
         DateTime lastBalloon = DateTime.MinValue;
@@ -1771,6 +2085,10 @@ namespace PokeIdleMulti
             AddCheck(items, "Tela adaptativa (preenche o ultrawide)", Cfg.Adaptive,
                 "O jogo ocupa todo o espaço de cada conta, em qualquer proporção de tela. Desligada, fica em 16:9 com barras pretas.",
                 delegate(bool on) { Cfg.Adaptive = on; foreach (var p in Active) p.FitView(); SaveSoon(); });
+            bool zoomed = false;
+            foreach (var p in Active) if (Cfg.Zoom[p.Index] != 100) zoomed = true;
+            items.Add(new ToolStripMenuItem("Voltar o zoom de todas a 100%", null, delegate { foreach (var p in Active) p.SetZoom(100); })
+                { Enabled = zoomed, ToolTipText = "Ctrl+scroll sobre uma conta muda o zoom dela." });
             AddCheck(items, "Menos animações", Cfg.ReduceMotion,
                 "Liga o \"reduzir movimento\" do próprio site: corta partículas e brilhos decorativos.",
                 delegate(bool on) { Cfg.ReduceMotion = on; foreach (var p in Active) p.ApplyMotion(); SaveSoon(); });
@@ -1842,6 +2160,7 @@ namespace PokeIdleMulti
         async Task SetRenderScaleAsync(int v)
         {
             if (v == Cfg.RenderScale || scaleBusy) return;
+            if (pricer != null) pricer.Close(); // o modo de desenho pode mudar
             Cfg.RenderScale = v;
             SaveSoon();
             UpdateStatusText();
@@ -2151,6 +2470,8 @@ namespace PokeIdleMulti
                 panes[f].BringToFront();
             }
             UpdateHidden();
+            ReleaseOffImage();
+            foreach (var p in Active) p.RefreshOff(); // o pedaço da imagem depende da posição da conta
         }
 
         void UpdateHidden()
@@ -2247,24 +2568,59 @@ namespace PokeIdleMulti
         bool huntErrorShown;
 
 
-        // Uma vez, ~10 s depois de ir para a bandeja: tira da RAM o que os processos do app não estão usando.
-        // Repetir não adianta: o jogo continua rodando e o Windows traz tudo de volta em segundos.
-        void MaybeTrimMemory()
+        // Na bandeja, tira da RAM o que os processos do app não estão usando: uma vez ~10 s depois de ir para lá e,
+        // depois, só se o total chegar a 600 MB. O jogo segue rodando e o Windows traz de volta o que ele usa, então
+        // há um intervalo mínimo entre as limpezas por limite, para não ficar repetindo à toa.
+        const int RamCheckSeconds = 30;
+        DateTime ramCheckAt = DateTime.MinValue, ramTrimAfter = DateTime.MinValue;
+
+        static int TestInt(string name, int normal)
         {
-            if (DateTime.Now < trimAt) return;
-            trimAt = DateTime.MaxValue;
-            if (!inTray) return;
-            string log = Environment.GetEnvironmentVariable("POKEIDLEMULTI_LOG"); // só para testes
-            if (!string.IsNullOrEmpty(log)) try { File.AppendAllText(log, DateTime.Now.ToString("HH:mm:ss") + " limpeza de memoria" + Environment.NewLine); } catch { }
+            int v;
+            return int.TryParse(Environment.GetEnvironmentVariable(name), out v) ? v : normal; // variáveis só para testes
+        }
+        static readonly int RamLimitMB = TestInt("POKEIDLEMULTI_RAM_LIMIT", 600);
+        static readonly int RamCooldown = TestInt("POKEIDLEMULTI_RAM_COOLDOWN", 600); // segundos
+
+        System.Collections.Generic.List<int> AppProcessIds()
+        {
             var ids = new System.Collections.Generic.List<int>();
             try
             {
-                if (env != null)
+                if (env != null && !envDead)
                     foreach (var pi in env.GetProcessInfos()) ids.Add(pi.ProcessId);
             }
             catch { }
-            GC.Collect();
             ids.Add(System.Diagnostics.Process.GetCurrentProcess().Id);
+            return ids;
+        }
+
+        void MaybeTrimMemory()
+        {
+            if (!inTray) return;
+            var now = DateTime.Now;
+            if (trimAt != DateTime.MaxValue)
+            {
+                if (now < trimAt) return;
+                trimAt = DateTime.MaxValue;
+                ramCheckAt = now.AddSeconds(RamCheckSeconds);
+                TrimAll("limpeza de memoria");
+                return;
+            }
+            if (now < ramCheckAt || now < ramTrimAfter) return;
+            ramCheckAt = now.AddSeconds(RamCheckSeconds);
+            long total = 0;
+            foreach (int id in AppProcessIds()) total += Native.PrivateRam(id);
+            if (total < RamLimitMB * 1048576L) return;
+            ramTrimAfter = now.AddSeconds(RamCooldown);
+            TrimAll("limpeza por limite: " + total / 1048576 + " MB");
+        }
+
+        void TrimAll(string why)
+        {
+            LogTest(why);
+            GC.Collect();
+            var ids = AppProcessIds();
             Task.Run(delegate { foreach (int id in ids) { try { Native.TrimWorkingSet(id); } catch { } } });
         }
 
@@ -2319,6 +2675,7 @@ namespace PokeIdleMulti
             wasMaximized = WindowState == FormWindowState.Maximized;
             normalBounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
             inTray = true; // antes de mexer na janela: congela o layout e a posição salva
+            if (pricer != null) pricer.Hide();
             UpdateHidden();
             if (WindowState != FormWindowState.Normal) WindowState = FormWindowState.Normal;
             int ex = Native.GetWindowLong(Handle, Native.GWL_EXSTYLE);
@@ -2344,9 +2701,11 @@ namespace PokeIdleMulti
                 else CenterToScreen();
                 if (Taskbar != null) try { Taskbar.AddTab(Handle); } catch { }
                 if (wasMaximized) WindowState = FormWindowState.Maximized;
+                trimAt = DateTime.MaxValue;
                 inTray = false; // só agora, com o tamanho final, as contas são posicionadas e voltam a desenhar
                 LayoutPanes();
                 TrackBounds();
+                if (pricer != null) pricer.Show();
             }
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
             Activate();

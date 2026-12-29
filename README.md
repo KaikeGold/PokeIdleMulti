@@ -10,12 +10,15 @@ App leve para Windows que roda até 4 contas do [PokeIdle](https://pokeidle.io/a
 - Aviso na bandeja quando uma conta volta para a tela de login
 - Atualização do app pelas releases do GitHub, com um clique
 - Tela adaptativa: o jogo preenche todo o espaço da conta, inclusive em ultrawide (21:9, 32:9), com pelo menos 1920x1080 de layout; dá para voltar ao 16:9 fixo em ⚙ Configurações
+- Zoom por conta com Ctrl+scroll (50% a 300%), lembrado ao reabrir; ⚙ Configurações volta todas a 100%
+- Botão **$**: abre o [precificador de Pokémon](https://briaoale.github.io/tools/precificador-pokemon/) numa janela pop-up por cima do app
+- Imagem opcional nas contas com a visualização desligada: `fundo.jpg` (ou `.png`) em `%LOCALAPPDATA%\PokeIdleMulti`, com o texto da linha `offtext=` do `config.ini`; na grade ela vira um mosaico
 - Voltar/avançar, e cada conta reabre na mesma página e rolagem
 - Som único para todas as contas: o app sempre abre mudo; 🔇 ou Ctrl+M liga e desliga
 - Resolução interna reduzida (75/50/35%) para economizar GPU, mantendo o layout
 - Contador e limite de FPS, menos animações, desligar a visualização de uma conta mantendo-a rodando
 - Bandeja do sistema (fechar a janela ou INSERT): continua rodando em segundo plano, com opção de congelar as contas e de iniciar com o Windows
-- Economia de CPU/RAM: contas ocultas (outra maximizada, outra aba ou app na bandeja) nunca são desenhadas, descarrega contas paradas no login, manda a memória ociosa para o disco ao ir para a bandeja
+- Economia de CPU/RAM: contas ocultas (outra maximizada, outra aba ou app na bandeja) nunca são desenhadas, descarrega contas paradas no login, manda a memória ociosa para o disco ao ir para a bandeja e se passar de 600 MB lá
 - Extensão [/hunt for PokeIdle](https://pokeidleguide.io/#hunt) já instalada, com atualização automática pela Chrome Web Store
 
 ## Usar
